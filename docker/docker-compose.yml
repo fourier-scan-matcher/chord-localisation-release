@@ -1,0 +1,16 @@
+services:
+  chord_localisation:
+
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+
+    image: li9i/chord-localisation:lyrical
+    container_name: chord_localisation
+    tty: true
+    network_mode: "host"
+    ipc: host
+
+    volumes:
+      - ./shared-input:/home/chord_localisation/shared-input:rw
+      - ./shared-output:/home/chord_localisation/shared-output:rw

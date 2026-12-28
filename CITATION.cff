@@ -1,0 +1,10 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+type: software
+title: "CHORD: Coarse-to-fine Harmonic Optimisation of Range Data"
+version: 1.0.0
+license: MIT
+repository-code: https://github.com/fourier-scan-matcher/chord-localisation
+authors:
+  - family-names: Filotheou
+    given-names: Alexandros

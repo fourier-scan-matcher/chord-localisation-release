@@ -1,0 +1,256 @@
+#______________________________________________________________________________
+# Lidar odometry: match each scan against a recent scan that is kept, the
+# keyframe, and report how far the sensor moved since the scan before. No map
+# and no pose estimate are needed.
+#
+# Launch it with
+#
+#   ros2 launch chord_localisation chord_localisation.launch.xml
+#
+# which uses this file and the node name chord_localisation by default. To run
+# this alongside a correcting node, give each one its own name and its own file:
+#
+#   ros2 launch chord_localisation chord_localisation.launch.xml \
+#     node_name:=chord_localisation_odometry
+#
+# The key below is the wildcard rather than a node name, so this file applies
+# whatever the node is called and renaming the node cannot silently drop every
+# setting in it.
+#______________________________________________________________________________
+/**:
+  ros__parameters:
+
+    # --------------------------------------------------------------------------
+    # Mode
+    # --------------------------------------------------------------------------
+    # There is no default: a node that does not know which of the two things it
+    # does has nothing sensible to fall back on, and it refuses to start rather
+    # than guess. The settings of the other mode live in
+    # params_amelioration.yaml and are not read here, so nothing in that file
+    # can stop this node.
+    mode: "odometry"
+
+    # --------------------------------------------------------------------------
+    # IO topics
+    # --------------------------------------------------------------------------
+    # 2d scans are read here. Odometry mode expects a sensor that sees all the
+    # way round. It does not refuse a narrower one, but a scan that misses about
+    # half a turn in one block never becomes the keyframe, and so a sensor that
+    # sees no more than half a turn gives no odometry.
+    scan_topic: "/base_scan"
+
+    # Optional; where an initial pose may be provided. The node reads one
+    # message here when its service set_initial_pose is called, and nothing
+    # otherwise. Without such a call the trajectory starts at (0,0,0).
+    initial_pose_topic: "/amcl_pose"
+
+    # The pose accumulated from every match so far, the whole trajectory, and
+    # the displacement between the last two scans as an odometry message. The
+    # odometry message carries the covariance of the match against the keyframe.
+    pose_estimate_topic: "chord_localisation/pose_estimate"
+    path_estimate_topic: "chord_localisation/path_estimate"
+    lo_topic:            "chord_localisation/lo"
+
+    # --------------------------------------------------------------------------
+    # Frames
+    # --------------------------------------------------------------------------
+    # The accumulated pose and the path are given in global_frame_id. Frame
+    # names carry no leading slash; tf2 rejects one.
+    global_frame_id: "map"
+    lo_frame_id:     "lo"
+
+    # The frame that this node places in lo_frame_id. Its transform there is the
+    # motion of the sensor between the last two scans. It is a frame of the
+    # node's own, because a frame has one parent only: with the frame of the
+    # sensor itself here, this transform would cut the sensor off from the
+    # robot. Set it to that frame only when nothing else places the sensor.
+    #
+    # This setting names only the child of that transform. The messages on
+    # lo_topic name the scan's own frame as their child_frame_id, so whoever
+    # reads them can carry the velocity to the robot through the robot's tree.
+    # The step and the velocity are given along the axes of the sensor.
+    base_frame_id:   "chord_localisation/sensor"
+
+    # --------------------------------------------------------------------------
+    # Matcher
+    # --------------------------------------------------------------------------
+    # How many rays a scan is matched at.
+    #
+    # 0 matches at the number of rays that a whole turn has at the scan's own
+    # angle between two rays. The first scan that is kept settles the number for
+    # the session, and every later scan is laid out at it.
+    #
+    # Any other value lays every scan out at that many rays. Each ray of the
+    # scan goes to the nearest ray of the layout, and when several rays go to
+    # one, the nearest one counts. A lower value therefore drops rays, and a
+    # match takes less time. A ray of the layout to which none goes is missing,
+    # so a value above the scan's own number of rays leaves rays missing. This
+    # is the setting to reach for when a match takes longer than the interval
+    # between scans. The node says so when that happens.
+    #
+    # The least number of rays is twice the highest harmonic of the schedule
+    # below plus two, which is 130 for harmonic 64, and the most is 300000. A
+    # value outside of that is refused at start. A scan whose own angle between
+    # two rays gives a number outside of it is ignored with a warning.
+    size_scan: 0
+
+    # The bounds of the estimate around its start, along x and y in metres and
+    # in heading in radians. The result of a match never leaves them, so the
+    # true pose has to lie within them too. When a result lies on a bound, the
+    # match was cut there and the pose may be wrong. The step is published all
+    # the same, and the node warns. No warning is no proof of a right pose,
+    # because a match whose true pose is out of reach can also end at a wrong
+    # pose within the bounds. The settings under Keyframes say where a match
+    # starts.
+    xy_bound: 0.2
+    t_bound:  0.786
+
+    # The standard deviation of the noise of a range, in metres. It is optional.
+    # With 0.0 the node takes the result of every match as it is. With a value
+    # above 0.0 every result is tested against it. A result that fails the test
+    # makes the match start again from another pose within the bounds, at most
+    # max_recoveries times. When every start fails, the pose that fits best is
+    # published all the same, and the node warns that it fails the test.
+    range_noise:    0.0
+    max_recoveries: 10
+
+    # The seed of the poses from which a match starts again. 0 draws it from
+    # hardware entropy, so two runs over the same input can differ where a match
+    # started again. Any other value seeds the one generator of this node, once,
+    # at start.
+    rng_seed: 0
+
+    # What a match makes of the edges at which the keyframe jumps from a near
+    # wall to a far one. "unseen" takes them for places that the keyframe did
+    # not see. "walls" takes them for walls.
+    jump_edges: "unseen"
+
+    # --------------------------------------------------------------------------
+    # Estimate
+    # --------------------------------------------------------------------------
+    # The settings of the matching method. The values are the defaults of the
+    # library.
+
+    # A match compares the harmonics of two scans in stages. A low harmonic is
+    # the coarse shape of the surroundings and a high one the detail. Each
+    # number is the highest harmonic of one stage.
+    schedule: [8, 12, 16, 24, 32, 48, 64]
+    steps_per_stage: 6
+
+    # The damping of the steps: its value at the start of a stage, the factor on
+    # it after a rejected step, its divisor after a kept step, and how often one
+    # step is solved before the stage ends.
+    damping_start: 0.001
+    damping_up:    100.0
+    damping_down:  5.0
+    damping_tries: 2
+
+    # What is added to the diagonal of the linear system of a step.
+    ridge: 1.0e-12
+
+    # A stage ends at a step that is shorter than the first, in metres, and
+    # turns by less than the second, in radians.
+    step_epsilon_xy:      0.001
+    step_epsilon_heading: 0.0001
+
+    # A range that differs from the expected one by more than this many
+    # deviations of the typical difference is cut to that limit. Such a ray
+    # still steers the steps up to the stage before the harmonic below.
+    limit_deviations:        4.0
+    far_rays_below_harmonic: 16
+
+    # Missing rays between two measured ones count as rays to a straight wall
+    # when the angle between the two is at most the first value, in radians, and
+    # up to the stage before the harmonic of the second one.
+    widest_bridge:          0.09
+    bridges_below_harmonic: 32
+
+    # The last stage compares the ranges themselves: its most steps, how often
+    # one step is solved, and the length of a step at which it ends, as a share
+    # of one deviation of the estimate.
+    last_stage_steps:     10
+    last_stage_tries:     4
+    last_stage_tolerance: 0.1
+
+    # The limit of the test that range_noise switches on, in deviations of the
+    # noise, and what is added to it, in metres.
+    acceptance_deviations: 4.0
+    acceptance_offset:     0.001
+
+    # --------------------------------------------------------------------------
+    # Keyframes
+    # --------------------------------------------------------------------------
+    # Each scan is matched against the keyframe, a scan kept with the pose it
+    # was taken at, rather than always against the scan before it. A scan
+    # whose match lies at least keyframe_distance metres or keyframe_angle
+    # radians from the keyframe becomes the keyframe. Every scan is still
+    # matched and still yields a pose and an increment.
+    #
+    # With either of them at 0, every scan becomes the keyframe. The angle below
+    # is 5 degrees.
+    keyframe_distance: 0.50
+    keyframe_angle:    0.0873
+
+    # Each match starts where the scan would lie had it repeated the motion
+    # between the two scans before it, rather than at the keyframe's pose.
+    # That motion is scaled by the time since the scan before over the time
+    # it took, so a scan after dropped scans starts as far on as the sensor
+    # went at the same speed and turning rate. Off, every match starts at the
+    # keyframe's pose, unless the start from the wheel odometry below is on. The
+    # estimate stays within xy_bound of its start, so the keyframe above, which
+    # may lie 0.50 m away, needs this setting or the next one.
+    #
+    # With both of them off, set keyframe_distance to half of xy_bound at most.
+    # A match can then follow a step between two scans only up to xy_bound less
+    # the distance that the sensor has already gone from the keyframe. In the
+    # worst case that is xy_bound less keyframe_distance.
+    #
+    # The limit of this setting is a gap between two scans in which the sensor
+    # slowed down. The start then lies too far on, by the way that the sensor
+    # did not go. When that is more than xy_bound, the match cannot reach the
+    # right pose, and the error stays in every later pose. Where scans can go
+    # missing for long, start from the wheel odometry, which knows what the
+    # sensor did meanwhile. The comment on start_from_wheel_odometry says where
+    # that start ends. Set max_speed and max_turn_rate too.
+    # They refuse a match that ran away, but not one that only continued a
+    # motion which the sensor could have made. The motion is not continued
+    # after the node was stopped and started again.
+    start_from_previous_motion: true
+
+    # Each match starts where the wheel odometry's motion since the scan
+    # before puts the scan, in place of the previous motion. The sensor is
+    # placed in odom_frame_id at each scan's stamp through the transform tree,
+    # waiting at most tf_lookup_timeout seconds. A scan the tree cannot place
+    # starts as start_from_previous_motion says, and the node warns at most
+    # once every 10 s. While the tree holds no route between the two frames
+    # at its newest time, such as for a misspelt frame name, a tree without the
+    # sensor's mounting or a wheel odometry that has not started yet, a scan
+    # does not wait. The sensor is looked up by the frame that the scan names.
+    # Off, the odometry uses no wheel odometry at all.
+    #
+    # Its limit is a start outside the area that the keyframe saw, for example
+    # after a long gap that ends in another room, or when the wheel odometry
+    # begins anew elsewhere. The scan is then matched from the last pose
+    # instead, and the node warns. The motion made meanwhile beyond xy_bound is
+    # lost, and that error stays in every later pose.
+    start_from_wheel_odometry: false
+    odom_frame_id:     "odom"
+    tf_lookup_timeout: 0.1
+
+    # The fastest the sensor can move, in metres per second, and turn, in
+    # radians per second. A match that puts the sensor further from the last
+    # scan, or turns it further, than that over the time between the two
+    # scans' stamps is refused: the scan gets no pose, and the next scan is
+    # matched as if it had not come. A match started from the previous motion
+    # that went wrong once can otherwise pass its wrong motion on to the
+    # matches after it. 0 sets no limit.
+    max_speed:     0.0
+    max_turn_rate: 0.0
+
+    # --------------------------------------------------------------------------
+    # Node behaviour
+    # --------------------------------------------------------------------------
+    # Sensor drivers commonly publish "best_effort", and a "reliable"
+    # subscription to such a publisher receives nothing at all.
+    scan_qos_reliability: "reliable"
+    scan_qos_depth:       1
