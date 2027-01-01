@@ -162,6 +162,10 @@ if(BUILD_TESTING)
     ENV ROS_DOMAIN_ID=85
     APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/test)
 
+  add_launch_test(test/test_moving_sensor.py TIMEOUT 300
+    ENV ROS_DOMAIN_ID=86
+    APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/test)
+
   foreach(test_target test_chord_localisation_geometry
                       test_chord_localisation_harmonics
                       test_chord_localisation_joint_estimator

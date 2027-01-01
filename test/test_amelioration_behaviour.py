@@ -253,8 +253,10 @@ class TestAmeliorationBehaviour(NodeCase):
         self.assertAlmostEqual(published.range_max, RANGE_MAX, places=6)
 
     def test_an_estimate_outside_the_map_is_refused(self):
-        """Refuse an estimate that lies outside the map."""
-        self.assertIn('outside', self.refusal(pose=(-20.0, -20.0, 0.0)))
+        """Refuse an estimate outside the map, which no wheels have moved."""
+        reason = self.refusal(pose=(-20.0, -20.0, 0.0))
+        self.assertIn('outside', reason)
+        self.assertNotIn('at the stamp of the scan', reason)
 
     def test_an_estimate_in_another_frame_is_refused(self):
         """Refuse an estimate in a frame other than that of the map."""
@@ -292,6 +294,26 @@ class TestAmeliorationBehaviour(NodeCase):
         self.harness.spin(3.0)
 
         self.assert_recovered(self.harness.corrected,
+                              room_scan(*true_sensor_pose()))
+
+    def test_a_scan_stamped_before_zero_is_refused_and_the_next_served(self):
+        """
+        Refuse a scan stamped before zero and correct the estimate after it.
+
+        A throw that escaped the correction would stop the node.
+        """
+        self.harness.call('start')
+        self.harness.publish_scan(BEFORE_ZERO)
+        self.harness.spin(0.5)
+        self.harness.clear()
+        self.harness.publish_estimate(SECOND, displaced((0.10, -0.08, 0.05)))
+        self.harness.spin(1.0)
+        self.assertEqual(self.harness.corrected, [])
+        response = self.harness.call('correct_once')
+        self.assertFalse(response.success)
+        self.assertIn('scan is stamped before zero', response.message)
+
+        self.assert_recovered(self.correct((0.10, -0.08, 0.05)),
                               room_scan(*true_sensor_pose()))
 
     def test_a_scan_with_no_usable_range_is_refused(self):

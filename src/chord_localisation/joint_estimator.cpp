@@ -63,6 +63,14 @@ struct NormalEquations
   Eigen::Vector3d right_side;
 };
 
+/** @brief The costs of the current pose and of a trial, taken over the same
+ * rays. */
+struct StepCosts
+{
+  double before;
+  double after;
+};
+
 /** @brief Returns the pose within the bounds around a centre that is nearest
  * to a pose. */
 Pose clampToBounds(const Pose& pose, const Pose& centre,
@@ -76,6 +84,20 @@ Pose clampToBounds(const Pose& pose, const Pose& centre,
     std::clamp(pose.y, centre.y - bound_xy, centre.y + bound_xy),
     wrapAngle(
       centre.heading + std::clamp(turn, -bound_heading, bound_heading))};
+}
+
+/** @brief Returns whether a match against references may take a pose. It may
+ * take one outside the first reference only when that is the only one and has
+ * one-sided walls and a gap. */
+bool isAllowed(const Pose& pose, std::span<const Reference> references)
+{
+  const Reference& first = references.front();
+  if (references.size() > 1)
+  {
+    return isInsideOneOfSeveral(pose, first);
+  }
+  const bool may_lie_outside = first.one_sided && !first.gaps.empty();
+  return may_lie_outside || isInside(pose, first);
 }
 
 /** @brief Moves the values that meet a condition to the front, and returns how
@@ -348,13 +370,21 @@ class SchedulePass
    * the limit and the matrix of their normal equations, when they give one. */
   std::optional<Eigen::Matrix3d> covariance(const Eigen::Matrix3d& fit_matrix);
 
+  /** @brief Computes the slopes of the virtual scan of the current pose, with
+   * jumps cut to the limit. */
+  void setSlopes();
+
   /** @brief Computes how the range of every ray of the virtual scan changes
-   * with the current pose, with jumps cut to the limit. */
+   * with the current pose, from the slopes of that scan. */
   void setDerivatives();
 
   /** @brief Returns the limit on the range differences whose median absolute
    * value is given. */
   double limitFor(double median_difference_m) const;
+
+  /** @brief Returns the limit on absolute range differences that comes from
+   * the median of those within the limit itself, and reorders them. */
+  double settledLimit(std::span<double> differences) const;
 
   /** @brief Returns the mean over the rays that neither scan misses of the
    * squared range differences to a virtual scan, each cut to the limit. That
@@ -381,20 +411,25 @@ class SchedulePass
 
   /** @brief Returns the normal equations of the rays whose range difference
    * lies within the limit at the current pose. */
-  NormalEquations rayEquations();
+  NormalEquations rayEquations() const;
 
   /**
    * @brief Tries the step that the equations give, with more damping after
    * every try that does not lower the cost, and returns whether the pose has
    * moved. `isShort` says whether a movement in x, y and heading is so short
-   * that the stage ends, and `costOfTrial` gives the cost of the trial scan.
-   * After a failed try the damping is at least `least_retry_damping` times the
-   * factor on it.
+   * that the stage ends, and `costsOfTrial` gives the costs that the trial scan
+   * is judged by, from the cost of the current pose. After a failed try the
+   * damping is at least `least_retry_damping` times the factor on it.
    */
-  template <typename IsShort, typename CostOfTrial>
+  template <typename IsShort, typename CostsOfTrial>
   bool dampedStep(const NormalEquations& equations, std::size_t tries,
     double least_retry_damping, double& damping, double& cost,
-    IsShort isShort, CostOfTrial costOfTrial);
+    IsShort isShort, CostsOfTrial costsOfTrial);
+
+  /** @brief Returns the costs of harmonics 0 to K at the current pose and at
+   * the trial, from the cost at the current pose. A ray that has no range at
+   * the trial takes no part in either. */
+  StepCosts costsOfTrial(double cost, std::size_t max_harmonic);
 
   /** @brief Makes a pose the current one, and takes its virtual scan out of
    * the two buffers. */
@@ -412,6 +447,7 @@ class SchedulePass
   /** @brief Computes the harmonics of the limited differences between the
    * scan and a virtual scan, each multiplied by the weight of its ray. */
   void computeDifferences(std::span<const double> virtual_scan,
+    std::span<const double> weights,
     std::span<std::complex<double>> harmonics);
 
   /** @brief Computes the Jacobian of the limited range differences at the
@@ -559,6 +595,7 @@ Pose SchedulePass::turnToScan(const Pose& pose)
     std::ranges::min_element(scores) - scores.begin() - most_turns;
   limit_ = limitFor(median(differencesAfterTurn(firstRayOf(first_turns))));
   margin_m_ = std::isfinite(limit_) ? limit_ : 0.0;
+  setSlopes();
   setDerivatives();
 
   const std::ptrdiff_t best_turns = nearestOfBest(candidates, rays_per_turn);
@@ -571,9 +608,13 @@ double SchedulePass::margin() const
   return margin_m_;
 }
 
-void SchedulePass::setDerivatives()
+void SchedulePass::setSlopes()
 {
   limitedSlopes(estimate_.scan, limit_, slopes_);
+}
+
+void SchedulePass::setDerivatives()
+{
   derivatives_ = rangeDerivatives(slopes_, estimate_.pose.heading);
 }
 
@@ -613,8 +654,8 @@ std::span<double> SchedulePass::differencesAfterTurnAndShift(
   for (std::ptrdiff_t ray = 0; ray < ray_count; ++ray)
   {
     const double weight = measured_[ray] * known_[from];
-    const double difference = weight *
-      std::clamp(scan_[ray] - estimate_.scan[from], -limit_, limit_);
+    const double difference = weight > 0.0 ?
+      std::clamp(scan_[ray] - estimate_.scan[from], -limit_, limit_) : 0.0;
     const double by_x = weight * derivatives_[from].x();
     const double by_y = weight * derivatives_[from].y();
     xx += by_x * by_x;
@@ -698,16 +739,28 @@ std::ptrdiff_t SchedulePass::nearestOfBest(
  * @details It returns `inverse(A) * B * inverse(A)'`, which the page
  * `doc/chord_maintenance.md` derives. It returns nothing when the rays
  * within the limit do not fix the pose or one ray alone fixes a direction.
+ * Both tests compare a share with `least_rest`, below which rounding can have
+ * taken more than half of the digits. The first share is the least pivot of
+ * the fit matrix over the greatest one. Before it is taken, the heading gets a
+ * unit that makes its entry the mean of those of x and y, so that the size of
+ * the room does not change the share.
  */
 std::optional<Eigen::Matrix3d> SchedulePass::covariance(
   const Eigen::Matrix3d& fit_matrix)
 {
-  const Eigen::FullPivLU<Eigen::Matrix3d> fit(fit_matrix);
-  if (!fit.isInvertible())
+  const double least_rest =
+    std::sqrt(std::numeric_limits<double>::epsilon());
+  Eigen::Vector3d units =
+    Eigen::Vector3d::Constant(std::sqrt(fit_matrix(2, 2)));
+  units[2] = std::sqrt(fit_matrix.diagonal().head<2>().mean());
+  const Eigen::Matrix3d in_one_unit =
+    units.asDiagonal() * fit_matrix * units.asDiagonal();
+  if (!Eigen::FullPivLU<Eigen::Matrix3d>(in_one_unit).setThreshold(least_rest)
+    .isInvertible())
   {
     return std::nullopt;
   }
-  const Eigen::Matrix3d fit_inverse = fit.inverse();
+  const Eigen::Matrix3d fit_inverse = fit_matrix.fullPivLu().inverse();
   std::ranges::transform(scan_, estimate_.scan, trial_scan_.begin(),
     [](double range, double virtual_range)
     {
@@ -717,8 +770,6 @@ std::optional<Eigen::Matrix3d> SchedulePass::covariance(
   const std::vector<Eigen::Vector3d> scan_derivatives =
     rangeDerivatives(slopes_, estimate_.pose.heading);
 
-  const double least_rest =
-    std::sqrt(std::numeric_limits<double>::epsilon());
   Eigen::Matrix3d bread = Eigen::Matrix3d::Zero();
   Eigen::Matrix3d meat = Eigen::Matrix3d::Zero();
   for (std::size_t ray = 0; ray < scan_.size(); ++ray)
@@ -755,6 +806,28 @@ double SchedulePass::limitFor(double median_difference_m) const
     median_difference_m;
 }
 
+/**
+ * @details Wrong rays raise the median of all differences, and with it the
+ * limit. The limit is therefore taken again from the differences within it,
+ * until it falls no further.
+ */
+double SchedulePass::settledLimit(std::span<double> differences) const
+{
+  double limit = limitFor(median(differences));
+  while (true)
+  {
+    const std::size_t count = moveToFront(differences,
+      [limit](double difference) { return difference <= limit; });
+    differences = differences.first(count);
+    const double next = limitFor(median(differences));
+    if (!(next < limit))
+    {
+      return limit;
+    }
+    limit = next;
+  }
+}
+
 double SchedulePass::cutCost(std::span<const double> virtual_scan,
   std::span<const double> known) const
 {
@@ -780,7 +853,8 @@ double SchedulePass::cutCost(std::span<const double> virtual_scan,
  * wide limit of its own. The limit is that of the candidate with the least
  * median difference, which is the one whose better half of the rays fits
  * closest. That candidate wins when costs are equal, as they all are when it
- * fits without any difference and the limit is 0.
+ * fits without any difference and the limit is 0. The last stage gets the
+ * settled limit of the winner.
  */
 void SchedulePass::takeBestCandidate()
 {
@@ -808,7 +882,7 @@ void SchedulePass::takeBestCandidate()
       best = &candidate;
     }
   }
-  limit_ = limitFor(best->median_difference_m);
+  limit_ = settledLimit(differencesTo(best->scan, best->known));
   moveTo(best->pose, best->scan, best->known);
 }
 
@@ -826,24 +900,31 @@ void SchedulePass::runLastStage()
   {
     return;
   }
+  setSlopes();
+  setDerivatives();
   const double deviation_m = limit_ / parameters_.limit_deviations;
   double damping = 0.0;
-  double cost = cutCost(estimate_.scan, known_);
   NormalEquations equations = rayEquations();
+  double cost = cutCost(estimate_.scan, known_);
   const auto isShort = [&](const Eigen::Vector3d& movement)
   {
     const double length =
       std::sqrt(movement.dot(equations.matrix * movement)) / deviation_m;
     return length < parameters_.last_stage_tolerance;
   };
-  const auto costOfTrial = [&] { return cutCost(trial_scan_, trial_known_); };
+  const auto costsOfTrial = [this](double before)
+  {
+    return StepCosts{before, cutCost(trial_scan_, trial_known_)};
+  };
   for (std::size_t i = 0; i < parameters_.last_stage_steps; ++i)
   {
     if (!dampedStep(equations, parameters_.last_stage_tries,
-      parameters_.damping_start, damping, cost, isShort, costOfTrial))
+      parameters_.damping_start, damping, cost, isShort, costsOfTrial))
     {
       break;
     }
+    setSlopes();
+    setDerivatives();
     equations = rayEquations();
   }
   estimate_.covariance = covariance(equations.matrix);
@@ -855,9 +936,8 @@ bool SchedulePass::isWithinLimit(std::size_t ray) const
     std::abs(scan_[ray] - estimate_.scan[ray]) <= limit_;
 }
 
-NormalEquations SchedulePass::rayEquations()
+NormalEquations SchedulePass::rayEquations() const
 {
-  setDerivatives();
   NormalEquations equations{Eigen::Matrix3d::Zero(), Eigen::Vector3d::Zero()};
   for (std::size_t ray = 0; ray < scan_.size(); ++ray)
   {
@@ -873,10 +953,10 @@ NormalEquations SchedulePass::rayEquations()
   return equations;
 }
 
-template <typename IsShort, typename CostOfTrial>
+template <typename IsShort, typename CostsOfTrial>
 bool SchedulePass::dampedStep(const NormalEquations& equations,
   std::size_t tries, double least_retry_damping, double& damping,
-  double& cost, IsShort isShort, CostOfTrial costOfTrial)
+  double& cost, IsShort isShort, CostsOfTrial costsOfTrial)
 {
   for (std::size_t i = 0; i < tries; ++i)
   {
@@ -888,13 +968,13 @@ bool SchedulePass::dampedStep(const NormalEquations& equations,
     {
       return false;
     }
-    if (isInside(trial, references_.front()))
+    if (isAllowed(trial, references_))
     {
       cast(trial, trial_scan_, trial_known_, parameters_.jump_edges);
-      const double trial_cost = costOfTrial();
-      if (trial_cost < cost)
+      const StepCosts costs = costsOfTrial(cost);
+      if (costs.after < costs.before)
       {
-        cost = trial_cost;
+        cost = costs.after;
         moveTo(trial, trial_scan_, trial_known_);
         damping /= parameters_.damping_down;
         return true;
@@ -942,7 +1022,7 @@ void SchedulePass::runStages(const Pose& start)
         weighRays(bridged);
         setLimit();
         linearise(without_far_rays);
-        computeDifferences(estimate_.scan, difference_harmonics_);
+        computeDifferences(estimate_.scan, weights_, difference_harmonics_);
         was_bridged = bridged;
         was_without_far_rays = without_far_rays;
       }
@@ -1034,7 +1114,8 @@ void SchedulePass::bridgeMissingRays()
 
 /**
  * @details The weights hold for the current pose and for the trials of the
- * step from it, so that the costs of a step are sums over the same rays.
+ * step from it. A trial leaves out the rays that have no range there, on both
+ * sides, so that the costs of a step are sums over the same rays.
  */
 void SchedulePass::weighRays(bool with_bridges)
 {
@@ -1043,12 +1124,12 @@ void SchedulePass::weighRays(bool with_bridges)
 }
 
 void SchedulePass::computeDifferences(std::span<const double> virtual_scan,
-  std::span<std::complex<double>> harmonics)
+  std::span<const double> weights, std::span<std::complex<double>> harmonics)
 {
   for (std::size_t i = 0; i < scan_.size(); ++i)
   {
-    ray_values_[i] = weights_[i] *
-      std::clamp(scan_[i] - virtual_scan[i], -limit_, limit_);
+    ray_values_[i] = weights[i] > 0.0 ?
+      std::clamp(scan_[i] - virtual_scan[i], -limit_, limit_) : 0.0;
   }
   transform_.compute(ray_values_, harmonics);
 }
@@ -1062,7 +1143,7 @@ void SchedulePass::computeDifferences(std::span<const double> virtual_scan,
 void SchedulePass::linearise(bool without_far_rays)
 {
   const std::vector<double>& virtual_scan = estimate_.scan;
-  limitedSlopes(virtual_scan, limit_, slopes_);
+  setSlopes();
   std::ranges::copy(weights_, ray_values_.begin());
   if (without_far_rays)
   {
@@ -1084,6 +1165,35 @@ void SchedulePass::setLimit()
     absoluteDifferences(scan_, estimate_.scan, weights_, ray_values_)));
 }
 
+/**
+ * @details The step moves the end of the walls that the reference knows over
+ * the scan. A ray that passes that end has nothing to compare with at the
+ * trial, so a charge for it would speak against a step that fits every other
+ * ray better.
+ */
+StepCosts SchedulePass::costsOfTrial(double cost, std::size_t max_harmonic)
+{
+  const auto isCommon = [](double weight, double range)
+  {
+    return weight == 0.0 || std::isfinite(range);
+  };
+  if (std::ranges::equal(weights_, trial_scan_, isCommon))
+  {
+    computeDifferences(trial_scan_, weights_, trial_harmonics_);
+    return {cost, costOf(trial_harmonics_, max_harmonic)};
+  }
+  std::vector<double> common_weights(weights_.size());
+  std::ranges::transform(weights_, trial_scan_, common_weights.begin(),
+    [&](double weight, double range)
+    {
+      return isCommon(weight, range) ? weight : 0.0;
+    });
+  computeDifferences(estimate_.scan, common_weights, trial_harmonics_);
+  const double before = costOf(trial_harmonics_, max_harmonic);
+  computeDifferences(trial_scan_, common_weights, trial_harmonics_);
+  return {before, costOf(trial_harmonics_, max_harmonic)};
+}
+
 /** @details It is a damped Gauss-Newton step. */
 bool SchedulePass::step(std::size_t max_harmonic, double& damping)
 {
@@ -1100,10 +1210,9 @@ bool SchedulePass::step(std::size_t max_harmonic, double& damping)
       return shift < parameters_.step_epsilon_xy_m &&
         turn < parameters_.step_epsilon_heading_rad;
     },
-    [&]
+    [&](double before)
     {
-      computeDifferences(trial_scan_, trial_harmonics_);
-      return costOf(trial_harmonics_, max_harmonic);
+      return costsOfTrial(before, max_harmonic);
     });
 }
 
@@ -1149,7 +1258,7 @@ std::optional<Estimate> JointEstimator::match(std::span<const double> scan,
   std::span<const Reference> references, const Pose& initial,
   std::optional<double> range_difference_m, const RestartSource& restarts)
 {
-  if (!isInside(initial, references.front()))
+  if (!isAllowed(initial, references))
   {
     return std::nullopt;
   }
@@ -1165,8 +1274,13 @@ std::optional<Estimate> JointEstimator::match(std::span<const double> scan,
     while (!(best.spread <= spread_limit) &&
       best.restarts < parameters_.max_restarts)
     {
+      Pose start = restarts();
+      while (references.size() > 1 && !isAllowed(start, references))
+      {
+        start = restarts();
+      }
       Estimate next =
-        solve(scan, references, restarts(), initial, first.margin());
+        solve(scan, references, start, initial, first.margin());
       addRestart(best, next);
     }
   }
@@ -1208,7 +1322,7 @@ RestartSource uniformRestarts(const Pose& initial, const Reference& reference,
     {
       pose = {initial.x + shift(engine), initial.y + shift(engine),
         wrapAngle(initial.heading + turn(engine))};
-    } while (!isInside(pose, reference));
+    } while (!isAllowed(pose, std::span(&reference, 1)));
     return pose;
   };
 }

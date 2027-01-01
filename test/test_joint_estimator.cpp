@@ -18,14 +18,18 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
+#include <unistd.h>
+
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
 #include <functional>
 #include <iterator>
 #include <limits>
 #include <numbers>
+#include <numeric>
 #include <optional>
 #include <random>
 #include <stdexcept>
@@ -33,6 +37,7 @@
 #include <vector>
 
 #include <Eigen/Core>
+#include <Eigen/LU>
 #include <gtest/gtest.h>
 
 #include "rooms.hpp"
@@ -700,6 +705,120 @@ TEST(Solve, LeavesGapOfReferenceOut)
   EXPECT_GT(errorAgainst({reference.outline}), parameters.step_epsilon_xy_m);
 }
 
+/** @brief The rays of an earlier scan with a blind sector. They lie so close
+ * together that its ring cuts the corners of a room by little. */
+constexpr std::size_t earlier_ray_count = 3600;
+
+/** @brief Returns the ring of an earlier scan with a field of view. */
+Reference narrowRing(const Pose& earlier, const Polygon& room,
+  double field_of_view_rad)
+{
+  return scanToReference(scanWithFieldOfView(earlier, room, earlier_ray_count,
+    field_of_view_rad), earlier, Parameters{});
+}
+
+class MatchOfNarrowScans : public ::testing::TestWithParam<double>
+{
+};
+
+/**
+ * @brief A match of two scans of one sensor with a blind sector of half a turn
+ * or more returns the true pose, from a start at the pose of the earlier scan.
+ */
+TEST_P(MatchOfNarrowScans, RecoversTruePose)
+{
+  const double field_of_view_rad = GetParam();
+  const Pose earlier{2.6, 1.9, 0.4};
+  const Pose truth{earlier.x + 0.10, earlier.y - 0.05,
+    earlier.heading + 0.15};
+
+  const std::optional<Estimate> estimate =
+    JointEstimator(Parameters{}, ray_count).match(
+      scanWithFieldOfView(truth, irregularRoom(), ray_count,
+        field_of_view_rad),
+      narrowRing(earlier, irregularRoom(), field_of_view_rad), earlier,
+      std::nullopt, {});
+
+  ASSERT_TRUE(estimate.has_value());
+  expectPoseOfStages(estimate->pose, truth);
+}
+
+INSTANTIATE_TEST_SUITE_P(FieldsOfView, MatchOfNarrowScans,
+  ::testing::Values(pi, 2.0 * pi / 3.0, pi / 2.0));
+
+/**
+ * @brief In a corridor a match returns the true pose when the sensor has backed
+ * up past the straight line across the blind sector of the earlier scan.
+ */
+TEST(Match, RecoversPoseFromBeyondBlindSectorOfEarlierScan)
+{
+  const double field_of_view_rad = 200.0 * pi / 180.0;
+  const double step_back_m = 0.15;
+  const Polygon corridor = rectangle(6.0, 1.2);
+  const Pose earlier{2.5, 0.6, 0.0};
+  const Pose truth = movedBack(earlier, step_back_m);
+  const double line_m = lineBehindSensor(scanWithFieldOfView(earlier, corridor,
+    earlier_ray_count, field_of_view_rad), field_of_view_rad);
+  ASSERT_GT(line_m, 0.0);
+  ASSERT_GT(step_back_m, line_m);
+
+  const std::optional<Estimate> estimate =
+    JointEstimator(Parameters{}, ray_count).match(
+      scanWithFieldOfView(truth, corridor, ray_count, field_of_view_rad),
+      narrowRing(earlier, corridor, field_of_view_rad), truth, std::nullopt,
+      {});
+
+  ASSERT_TRUE(estimate.has_value());
+  expectPoseOfStages(estimate->pose, truth);
+}
+
+/**
+ * @brief A match against an earlier scan of 270 degrees returns the true pose
+ * when the step towards it takes many rays past the end of the walls that the
+ * earlier scan saw.
+ */
+TEST(Match, RecoversPoseWhenRaysPassEndOfEarlierScan)
+{
+  const double field_of_view_rad = 1.5 * pi;
+  const double offset_m = 0.2;
+  const Polygon room = roomWithPartition();
+  const Pose earlier{3.1, 2.1, -1.0};
+  const Pose truth{earlier.x - offset_m, earlier.y + offset_m,
+    earlier.heading};
+
+  const std::optional<Estimate> estimate =
+    JointEstimator(Parameters{}, ray_count).match(
+      scanWithFieldOfView(truth, room, ray_count, field_of_view_rad),
+      narrowRing(earlier, room, field_of_view_rad), earlier, std::nullopt,
+      {});
+
+  ASSERT_TRUE(estimate.has_value());
+  expectPoseOfStages(estimate->pose, truth);
+}
+
+/**
+ * @brief A match against an earlier scan of half a turn returns the true pose
+ * where a step that sheds rays fits the rays it keeps worse than before. Such a
+ * step is refused, because both sides are judged on the rays that it keeps.
+ */
+TEST(Match, RefusesStepThatOnlyShedsRays)
+{
+  const double offset_m = 0.2;
+  const double turn_rad = 0.3;
+  const Polygon room = rectangle(5.0, 3.0);
+  const Pose earlier{2.1, 1.8, -2.0};
+  const Pose truth{earlier.x + offset_m, earlier.y - offset_m,
+    earlier.heading + turn_rad};
+
+  const std::optional<Estimate> estimate =
+    JointEstimator(Parameters{}, ray_count).match(
+      scanWithFieldOfView(truth, room, ray_count, pi),
+      narrowRing(earlier, room, pi), earlier, std::nullopt, {});
+
+  ASSERT_TRUE(estimate.has_value());
+  expectPoseOfStages(estimate->pose, truth);
+}
+
 /**
  * @brief The result stays within the bounds around the centre when the true
  * pose lies outside them, and reaches the true pose when the bounds hold it.
@@ -795,6 +914,50 @@ TEST(Solve, FitsNoWorseThanItsStart)
 
     EXPECT_LE(limitedCost(scan, estimate.scan, limit_m),
       limitedCost(scan, cleanScan(truth), limit_m)) << "draw " << i;
+  }
+}
+
+/**
+ * @brief A pass chooses its pose by the first limit, and the limit settles only
+ * after that. The start is the true pose, but 35 % of the ranges are too short.
+ * The end of the one stage then fits better than the start by the first limit,
+ * and worse by the limit that settles at the start. The test computes the first
+ * limit as FitsNoWorseThanItsStart does, and takes the other one from the noise
+ * of the right rays.
+ */
+TEST(Solve, ChoosesPoseBeforeLimitSettles)
+{
+  Parameters parameters;
+  parameters.schedule = {parameters.schedule.back()};
+  parameters.last_stage_steps = 0;
+  const Pose truth{2.6, 1.9, 0.4};
+  const double range_noise_m = 0.03;
+  const double shortening_m = 0.2;
+  const std::size_t short_ray_count = 35 * ray_count / 100;
+  const double limit_at_start_m = parameters.limit_deviations * range_noise_m;
+  const std::size_t draws = 100;
+  std::mt19937_64 engine(1);
+  std::normal_distribution<double> noise(0.0, range_noise_m);
+  JointEstimator estimator(parameters, ray_count);
+
+  for (std::size_t i = 0; i < draws; ++i)
+  {
+    std::vector<double> scan = cleanScan(truth);
+    for (std::size_t ray = 0; ray < short_ray_count; ++ray)
+    {
+      scan[first_wrong_ray + ray] -= shortening_m;
+    }
+    addNoise(scan, noise, engine);
+    const Estimate estimate = estimator.solve(scan, {irregularRoom()}, truth,
+      truth);
+    const double first_limit_m = std::min(
+      limitOf(scan, estimate.scan, parameters),
+      limitOf(scan, cleanScan(truth), parameters));
+
+    EXPECT_LT(limitedCost(scan, estimate.scan, first_limit_m),
+      limitedCost(scan, cleanScan(truth), first_limit_m)) << "draw " << i;
+    EXPECT_GT(limitedCost(scan, estimate.scan, limit_at_start_m),
+      limitedCost(scan, cleanScan(truth), limit_at_start_m)) << "draw " << i;
   }
 }
 
@@ -909,6 +1072,82 @@ TEST(Solve, HasNoCovarianceWhenOneRayFixesDirection)
     .covariance.has_value());
 }
 
+/** @brief Returns a room with a wall of 8 m, a wall of 6 m and a slanted wall
+ * of 10 m, whose middle lies a distance further out than a straight wall. All
+ * lengths are multiplied by a scale. */
+Polygon roomWithBentWall(double bend_m, double scale)
+{
+  return {{0.0, 0.0}, {8.0 * scale, 0.0},
+    {(4.0 + 0.6 * bend_m) * scale, (3.0 + 0.8 * bend_m) * scale},
+    {0.0, 6.0 * scale}};
+}
+
+/** @brief Returns the pose before the middle of the slanted wall, at 0.5 m
+ * times the scale of the room. A sensor with `slanted_wall_view_rad` sees no
+ * other wall from it. */
+Pose beforeSlantedWall(double scale)
+{
+  return {3.7 * scale, 2.6 * scale, 0.45};
+}
+
+constexpr double slanted_wall_view_rad = pi / 2.0;
+
+/** @brief A result has no covariance when all rays meet one straight wall, at a
+ * slant to the axes or along one, because they do not fix the position along
+ * it. */
+TEST(Solve, HasNoCovarianceFromOneStraightWall)
+{
+  const double range_noise_m = 0.01;
+  const std::size_t scan_count = 100;
+  const std::vector<std::pair<Polygon, Pose>> places{
+    {roomWithBentWall(0.0, 1.0), beforeSlantedWall(1.0)},
+    {rectangle(8.0, 3.0), {4.0, 2.5, 1.17}}};
+  std::mt19937_64 engine(3);
+  std::normal_distribution<double> noise(0.0, range_noise_m);
+  JointEstimator estimator(Parameters{}, ray_count);
+
+  for (const auto& [room, truth] : places)
+  {
+    for (std::size_t i = 0; i < scan_count; ++i)
+    {
+      std::vector<double> scan =
+        scanWithFieldOfView(truth, room, ray_count, slanted_wall_view_rad);
+      addNoise(scan, noise, engine);
+
+      EXPECT_FALSE(estimator.solve(scan, {room}, truth, truth)
+        .covariance.has_value()) << "scan " << i;
+    }
+  }
+}
+
+/** @brief The covariance agrees with the errors when the rays meet two walls
+ * that are nearly in line, which fix the position along them only weakly, in a
+ * room of either size. */
+TEST(Solve, GivesCovarianceThatAgreesWithErrorsOfWallsNearlyInLine)
+{
+  const double range_noise_m = 1e-5;
+  const double bend_m = 0.005;
+  JointEstimator estimator(Parameters{}, ray_count);
+
+  for (const double scale : {1.0, 10.0})
+  {
+    const Pose truth = beforeSlantedWall(scale);
+    const Polygon room = roomWithBentWall(bend_m, scale);
+    std::mt19937_64 engine(3);
+    std::normal_distribution<double> noise(0.0, range_noise_m);
+
+    const Eigen::Array3d ratios = errorOverPrediction(truth, 500, [&]
+    {
+      std::vector<double> scan =
+        scanWithFieldOfView(truth, room, ray_count, slanted_wall_view_rad);
+      addNoise(scan, noise, engine);
+      return estimator.solve(scan, {room}, truth, truth);
+    });
+
+    expectWithin(ratios, 0.85, 1.15);
+  }
+}
+
 /** @brief The covariance of a match against another scan agrees with the
  * errors when both scans miss half of their rays. */
 TEST(Solve, GivesCovarianceThatAgreesWithErrorsAgainstScanWithGaps)
@@ -964,6 +1203,112 @@ TEST(Solve, HasNoCovarianceFromThreeRays)
   EXPECT_FALSE(estimator.solve(scanOf(3), {irregularRoom()}, truth, truth)
     .covariance.has_value());
 }
+
+/** @brief Returns the covariance of a pose that the rays of a scan within a
+ * list fix, from their noise and from the central differences of the cast by
+ * the pose. It is that of a least-squares fit of the pose to these rays. */
+Eigen::Matrix3d covarianceOfFit(const Pose& pose,
+  const std::vector<std::size_t>& rays, double range_noise_m)
+{
+  const double step = 1e-5;
+  const std::vector<std::vector<double>> after{
+    cleanScan({pose.x + step, pose.y, pose.heading}),
+    cleanScan({pose.x, pose.y + step, pose.heading}),
+    cleanScan({pose.x, pose.y, pose.heading + step})};
+  const std::vector<std::vector<double>> before{
+    cleanScan({pose.x - step, pose.y, pose.heading}),
+    cleanScan({pose.x, pose.y - step, pose.heading}),
+    cleanScan({pose.x, pose.y, pose.heading - step})};
+  Eigen::Matrix3d information = Eigen::Matrix3d::Zero();
+  for (const std::size_t ray : rays)
+  {
+    Eigen::Vector3d change;
+    for (std::size_t i = 0; i < after.size(); ++i)
+    {
+      change[static_cast<Eigen::Index>(i)] =
+        (after[i][ray] - before[i][ray]) / (2.0 * step);
+    }
+    information += change * change.transpose();
+  }
+  return range_noise_m * range_noise_m * information.inverse();
+}
+
+/** @brief The share of the rays that end at something before the walls, and
+ * the share that end at a wall which moved back. */
+struct WrongShares
+{
+  double hidden;
+  double moved;
+};
+
+class SolveWithUnexplainedRays : public ::testing::TestWithParam<WrongShares>
+{
+};
+
+/**
+ * @brief The pose stays within four deviations of the noise when the reference
+ * does not explain a block of the rays, here up to 45 % of them. The deviation
+ * is that of a least-squares fit to the other rays alone.
+ *
+ * @details The wrong rays widen the limit that the median of all range
+ * differences gives. At 45 % the median is the quantile 0.5 / 0.55 of the sizes
+ * of the right ones, which is 1.69 deviations of the noise in place of 0.67.
+ * The limit is then 10 deviations in place of 4, and the wall that moved lies
+ * right there. It pulls the pose unless the last stage takes its limit from the
+ * rays within the limit. Half of all rays is where every such rule breaks down.
+ */
+TEST_P(SolveWithUnexplainedRays, StaysWithinNoiseOfOtherRays)
+{
+  const Pose truth{2.6, 1.9, 0.4};
+  const double range_noise_m = 0.01;
+  const double hidden_by_m = 1.0;
+  const double median_at_most_wrong = 1.69;
+  const Parameters parameters;
+  const double moved_by_m = parameters.limit_deviations * median_to_deviation *
+    median_at_most_wrong * range_noise_m;
+  const double deviations = 4.0;
+  const std::size_t draws = 100;
+  const std::size_t first_wrong = 60;
+  const auto raysOf = [](double share)
+  {
+    return static_cast<std::size_t>(share * static_cast<double>(ray_count));
+  };
+  const std::size_t first_moved = first_wrong + raysOf(GetParam().hidden);
+  const std::size_t first_right = first_moved + raysOf(GetParam().moved);
+  std::vector<double> disturbed = cleanScan(truth);
+  std::vector<std::size_t> right_rays;
+  for (std::size_t ray = 0; ray < ray_count; ++ray)
+  {
+    const bool is_right = ray < first_wrong || ray >= first_right;
+    if (is_right)
+    {
+      right_rays.push_back(ray);
+      continue;
+    }
+    disturbed[ray] += ray < first_moved ? -hidden_by_m : moved_by_m;
+  }
+  const Eigen::Matrix3d covariance =
+    covarianceOfFit(truth, right_rays, range_noise_m);
+  const double limit_m =
+    deviations * std::sqrt(covariance(0, 0) + covariance(1, 1));
+  const double limit_rad = deviations * std::sqrt(covariance(2, 2));
+  std::mt19937_64 engine(5);
+  std::normal_distribution<double> noise(0.0, range_noise_m);
+  JointEstimator estimator(parameters, ray_count);
+
+  for (std::size_t i = 0; i < draws; ++i)
+  {
+    SCOPED_TRACE(i);
+    std::vector<double> scan = disturbed;
+    addNoise(scan, noise, engine);
+    expectPose(estimator.solve(scan, {irregularRoom()}, truth, truth).pose,
+      truth, limit_m, limit_rad);
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(Shares, SolveWithUnexplainedRays, ::testing::Values(
+  WrongShares{0.0, 0.0}, WrongShares{0.2, 0.0}, WrongShares{0.4, 0.0},
+  WrongShares{0.4, 0.05}));
 
 /** @brief A match takes no restart when its first result passes the test. */
 TEST(Match, TakesNoRestartWhenFirstResultPasses)
@@ -1229,12 +1574,31 @@ TEST(Match, SeveralEarlierScansLowerErrorFromNoise)
   EXPECT_LT(std::sqrt(sum_three), largest_share * std::sqrt(sum_one));
 }
 
+/** @brief The mean of a number of errors and the standard error of that mean,
+ * which comes from the scatter of the errors. */
+struct MeanError
+{
+  double mean;
+  double standard_error;
+};
+
+/** @brief Returns the mean of errors and its standard error. */
+MeanError meanErrorOf(const std::vector<double>& errors)
+{
+  const double count = static_cast<double>(errors.size());
+  const double mean = std::reduce(errors.begin(), errors.end()) / count;
+  const double squares = std::transform_reduce(errors.begin(), errors.end(),
+    0.0, std::plus<>(),
+    [mean](double error) { return (error - mean) * (error - mean); });
+  return {mean, std::sqrt(squares / (count - 1.0) / count)};
+}
+
 /**
  * @brief An edge between two walls of an earlier scan does not pull the
  * estimate. The truth lies where it sees past the end of the partition, which
- * the earlier scan did not. With the jumps of the ring the RMS error of 200
- * noisy draws is at most 0.9 of that with a ring whose jumps are taken away.
- * The draws give 0.83.
+ * the earlier scan did not. The noise scatters the results but has the mean 0.
+ * So the mean error at a right angle to the partition is 0 to within three
+ * standard errors, and it is not when the jumps of the ring are taken away.
  */
 TEST(Match, IsNotPulledByEdgeBetweenTwoWalls)
 {
@@ -1242,36 +1606,39 @@ TEST(Match, IsNotPulledByEdgeBetweenTwoWalls)
   const double range_noise_m = 0.03;
   const Pose earlier{1.0, 1.2, 0.3};
   const Pose truth{1.0, 1.01, 0.3};
-  const std::size_t draws = 200;
-  const double largest_share = 0.9;
+  const std::size_t draws = 1000;
+  const double deviations = 3.0;
   std::mt19937_64 engine(7);
   std::normal_distribution<double> noise(0.0, range_noise_m);
   const auto noisyScan = [&](const Pose& pose)
   {
     std::vector<double> scan = scanAt(pose, roomWithPartition(), ray_count);
-    std::ranges::for_each(scan, [&](double& range) { range += noise(engine); });
+    addNoise(scan, noise, engine);
     return scan;
   };
   JointEstimator estimator(parameters, ray_count);
 
-  double sum_with_jumps = 0.0;
-  double sum_without = 0.0;
+  std::vector<double> errors_with_jumps;
+  std::vector<double> errors_without;
   for (std::size_t i = 0; i < draws; ++i)
   {
     const Reference ring =
       scanToReference(noisyScan(earlier), earlier, parameters);
     const Reference without_jumps{ring.outline, ring.gaps, ring.ring_starts};
     const std::vector<double> scan = noisyScan(truth);
-    const auto squaredError = [&](const Reference& reference)
+    const auto errorAgainst = [&](const Reference& reference)
     {
-      return std::pow(positionDifference(estimator.match(scan, reference,
-        earlier, std::nullopt, {}).value().pose, truth), 2);
+      return estimator.match(scan, reference, earlier, std::nullopt, {})
+        .value().pose.x - truth.x;
     };
-    sum_with_jumps += squaredError(ring);
-    sum_without += squaredError(without_jumps);
+    errors_with_jumps.push_back(errorAgainst(ring));
+    errors_without.push_back(errorAgainst(without_jumps));
   }
 
-  EXPECT_LT(std::sqrt(sum_with_jumps), largest_share * std::sqrt(sum_without));
+  const MeanError with_jumps = meanErrorOf(errors_with_jumps);
+  const MeanError without = meanErrorOf(errors_without);
+  EXPECT_LE(std::abs(with_jumps.mean), deviations * with_jumps.standard_error);
+  EXPECT_GT(std::abs(without.mean), deviations * without.standard_error);
 }
 
 /**
@@ -1435,6 +1802,168 @@ TEST(Match, TakesRestartWhenNoRayCountsFromFirstStart)
   EXPECT_LE(positionDifference(estimate.pose, truth), rounding);
 }
 
+/** @brief A match against the rings of two earlier scans of half a turn has no
+ * result from a start that lies outside the first ring. */
+TEST(Match, HasNoResultOutsideFirstOfSeveralRings)
+{
+  const double step_back_m = 0.1;
+  const Pose earlier{2.6, 1.9, 0.4};
+  const Pose start = movedBack(earlier, step_back_m);
+  const Pose turned{earlier.x, earlier.y, earlier.heading + pi};
+  const std::vector<Reference> rings{
+    narrowRing(earlier, irregularRoom(), pi),
+    narrowRing(turned, irregularRoom(), pi)};
+  ASSERT_FALSE(isInside(start, rings.front()));
+
+  EXPECT_FALSE(JointEstimator(Parameters{}, ray_count).match(
+    scanWithFieldOfView(start, irregularRoom(), ray_count, pi), rings, start,
+    std::nullopt, {}).has_value());
+}
+
+/** @brief A match against the rings of two earlier scans with a blind sector
+ * has a result when it starts at the place of the first one, at every
+ * heading. */
+TEST(Match, HasResultFromPlaceOfFirstOfSeveralRings)
+{
+  const std::size_t heading_count = 72;
+  for (const double field_of_view_rad : {11.0 * pi / 6.0, 1.5 * pi})
+  {
+    for (std::size_t i = 0; i < heading_count; ++i)
+    {
+      const Pose earlier{2.6, 1.9, rayBearing(i, heading_count, 0.0)};
+      SCOPED_TRACE(field_of_view_rad);
+      SCOPED_TRACE(earlier.heading);
+      const Reference ring =
+        narrowRing(earlier, irregularRoom(), field_of_view_rad);
+      const std::vector<Reference> rings{ring, ring};
+
+      EXPECT_TRUE(JointEstimator(Parameters{}, ray_count).match(
+        scanWithFieldOfView(earlier, irregularRoom(), ray_count,
+          field_of_view_rad), rings, earlier, std::nullopt, {}).has_value());
+    }
+  }
+}
+
+/** @brief Returns the distance from a sensor to the line through two points,
+ * along a bearing. */
+double distanceToLine(const Pose& sensor, double bearing, const Point& a,
+  const Point& b)
+{
+  const double edge_x = b.x - a.x;
+  const double edge_y = b.y - a.y;
+  return ((a.x - sensor.x) * edge_y - (a.y - sensor.y) * edge_x) /
+    (std::cos(bearing) * edge_y - std::sin(bearing) * edge_x);
+}
+
+/** @brief A match against two rings has a result from every place between the
+ * sensor of the first ring and the straight line across its blind sector, which
+ * is narrower than half a turn. */
+TEST(Match, HasResultFromBlindSectorOfFirstOfSeveralRings)
+{
+  const std::size_t heading_count = 72;
+  JointEstimator estimator(Parameters{}, ray_count);
+  for (const double field_of_view_rad :
+    {11.0 * pi / 6.0, 1.5 * pi, 10.0 * pi / 9.0})
+  {
+    for (std::size_t i = 0; i < heading_count; ++i)
+    {
+      const Pose sensor{2.6, 1.9, rayBearing(i, heading_count, 0.0)};
+      const std::vector<double> earlier = scanWithFieldOfView(sensor,
+        irregularRoom(), ray_count, field_of_view_rad);
+      const Reference ring = scanToReference(earlier, sensor, Parameters{});
+      const std::vector<Reference> rings{ring, ring};
+      const Polygon ends = scanToPolygon(earlier, sensor);
+      for (const double side : {-1.0 / 3.0, 0.0, 1.0 / 3.0})
+      {
+        const double bearing =
+          sensor.heading + pi + side * (pi - field_of_view_rad / 2.0);
+        const double way_m =
+          distanceToLine(sensor, bearing, ends.front(), ends.back());
+        for (const double share : {0.25, 0.5, 0.75})
+        {
+          const Pose start{sensor.x + share * way_m * std::cos(bearing),
+            sensor.y + share * way_m * std::sin(bearing), sensor.heading};
+
+          const std::optional<Estimate> estimate = estimator.match(
+            scanWithFieldOfView(start, irregularRoom(), ray_count,
+              field_of_view_rad), rings, start, std::nullopt, {});
+
+          ASSERT_TRUE(estimate) << field_of_view_rad << " " << sensor.heading;
+          EXPECT_LE(positionDifference(estimate->pose, start), 0.01);
+        }
+      }
+    }
+  }
+}
+
+/** @brief A match against two rings that starts at the place of the first
+ * sensor follows a step back into its blind sector. */
+TEST(Match, StepsBackIntoBlindSectorOfFirstOfSeveralRings)
+{
+  const double step_back_m = 0.15;
+  const double field_of_view_rad = 1.5 * pi;
+  const Pose earlier{2.6, 1.9, 0.4};
+  const Pose truth = movedBack(earlier, step_back_m);
+  const Reference ring =
+    narrowRing(earlier, irregularRoom(), field_of_view_rad);
+  const std::vector<Reference> rings{ring, ring};
+  ASSERT_FALSE(isInside(truth, ring));
+
+  const std::optional<Estimate> estimate =
+    JointEstimator(Parameters{}, ray_count).match(
+      scanWithFieldOfView(truth, irregularRoom(), ray_count,
+        field_of_view_rad), rings, earlier, std::nullopt, {});
+
+  ASSERT_TRUE(estimate);
+  expectPoseOfStages(estimate->pose, truth);
+}
+
+/** @brief The triangle between a sensor of 120 degrees and the line through its
+ * two end-points lies inside its ring. Against two rings a start there has no
+ * result, and against that ring alone it has one. */
+TEST(Match, HasNoResultBeforeStraightLineOfFirstOfSeveralNarrowRings)
+{
+  const double step_m = 0.1;
+  const double field_of_view_rad = 2.0 * pi / 3.0;
+  const Pose earlier{2.6, 1.9, 0.4};
+  const Pose start = movedBack(earlier, -step_m);
+  const Reference ring =
+    narrowRing(earlier, irregularRoom(), field_of_view_rad);
+  const std::vector<Reference> rings{ring, ring};
+  const std::vector<double> scan = scanWithFieldOfView(start,
+    irregularRoom(), ray_count, field_of_view_rad);
+  ASSERT_TRUE(isInside(start, ring));
+  JointEstimator estimator(Parameters{}, ray_count);
+
+  EXPECT_TRUE(estimator.match(scan, ring, start, std::nullopt, {}));
+  EXPECT_FALSE(estimator.match(scan, rings, start, std::nullopt, {}));
+}
+
+/** @brief A match against several rings takes no restart that lies outside the
+ * first ring, and takes the next pose of the source in its place. */
+TEST(Match, SkipsRestartOutsideFirstOfSeveralRings)
+{
+  const double step_m = 0.1;
+  Parameters parameters;
+  parameters.max_restarts = 1;
+  const Pose earlier{2.6, 1.9, 0.4};
+  const Pose inside = movedBack(earlier, -step_m);
+  const Pose outside = movedBack(earlier, step_m);
+  const Reference ring = narrowRing(earlier, irregularRoom(), pi);
+  const std::vector<Reference> rings{ring, ring};
+  ASSERT_TRUE(isInside(inside, ring));
+  ASSERT_FALSE(isInside(outside, ring));
+  ListedRestarts restarts({outside, inside});
+
+  const std::optional<Estimate> estimate =
+    JointEstimator(parameters, ray_count).match(disturbedScan(inside), rings,
+      inside, no_noise_m, restarts.source());
+
+  ASSERT_TRUE(estimate.has_value());
+  EXPECT_EQ(estimate->restarts, 1u);
+  EXPECT_EQ(restarts.taken(), 2u);
+}
+
 /** @brief Returns the poses that a source draws from one engine seed. */
 std::vector<Pose> drawnPoses(const Pose& initial, const Reference& room,
   const Parameters& parameters, std::mt19937_64::result_type seed)
@@ -1472,6 +2001,83 @@ TEST(UniformRestarts, StayWithinBoundsAndReference)
       parameters.bound_heading_rad + rounding);
     EXPECT_TRUE(isInside(pose, room));
   }
+}
+
+/** @brief Every pose around the sensor of an earlier scan of a whole turn lies
+ * inside the ring of that scan, also beside a wall. */
+TEST(UniformRestarts, StayInsideRingOfWholeScan)
+{
+  const Parameters parameters;
+  const Reference ring = scanToReference(
+    scanAt(beside_corner, irregularRoom(), ray_count), beside_corner,
+    parameters);
+  ASSERT_TRUE(ring.gaps.empty());
+
+  const std::vector<Pose> poses =
+    drawnPoses(beside_corner, ring, parameters, 1);
+
+  EXPECT_TRUE(std::ranges::all_of(poses, [&ring](const Pose& pose)
+  {
+    return isInside(pose, ring);
+  }));
+}
+
+/** @brief Returns whether a pose lies within the bounds around another one. */
+bool isWithinBounds(const Pose& pose, const Pose& centre,
+  const Parameters& parameters)
+{
+  return std::abs(pose.x - centre.x) <= parameters.bound_xy_m + rounding &&
+    std::abs(pose.y - centre.y) <= parameters.bound_xy_m + rounding &&
+    headingDifference(pose, centre) <=
+      parameters.bound_heading_rad + rounding;
+}
+
+/**
+ * @brief Around the sensor of an earlier scan of half a turn the poses lie
+ * within the bounds, and some lie behind the sensor and some ahead of it.
+ */
+TEST(UniformRestarts, LieOnBothSidesOfHalfTurnScan)
+{
+  const Parameters parameters;
+  const Pose earlier{2.6, 1.9, 0.4};
+  const Reference ring = narrowRing(earlier, irregularRoom(), pi);
+
+  const std::vector<Pose> poses = drawnPoses(earlier, ring, parameters, 1);
+
+  const auto isBehind = [&earlier](const Pose& pose)
+  {
+    return (pose.x - earlier.x) * std::cos(earlier.heading) +
+      (pose.y - earlier.y) * std::sin(earlier.heading) < 0.0;
+  };
+  EXPECT_TRUE(std::ranges::all_of(poses, [&](const Pose& pose)
+  {
+    return isWithinBounds(pose, earlier, parameters);
+  }));
+  EXPECT_TRUE(std::ranges::any_of(poses, isBehind));
+  EXPECT_FALSE(std::ranges::all_of(poses, isBehind));
+}
+
+/**
+ * @brief Around the sensor of an earlier scan of a quarter of a turn a source
+ * gives a pose within the bounds. The call runs in a process of its own, which
+ * an alarm ends, so that a call that never returns fails the test.
+ */
+TEST(UniformRestarts, ReturnPoseAtSensorOfQuarterTurnScan)
+{
+  const unsigned int deadline_s = 5;
+  const Parameters parameters;
+  const Pose earlier{2.6, 1.9, 0.4};
+  const Reference ring = narrowRing(earlier, irregularRoom(), pi / 2.0);
+  std::mt19937_64 engine(1);
+  const RestartSource source =
+    uniformRestarts(earlier, ring, parameters, engine);
+
+  EXPECT_EXIT(
+    {
+      alarm(deadline_s);
+      std::exit(isWithinBounds(source(), earlier, parameters) ?
+        EXIT_SUCCESS : EXIT_FAILURE);
+    }, ::testing::ExitedWithCode(EXIT_SUCCESS), "");
 }
 
 /** @brief Two engines with the same seed give the same poses. */

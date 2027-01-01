@@ -30,6 +30,7 @@
 
 #include "rooms.hpp"
 #include "chord_localisation/geometry.hpp"
+#include "chord_localisation/odometry.hpp"
 #include "chord_localisation/scan_layout.hpp"
 
 namespace chord_localisation::test
@@ -43,6 +44,8 @@ constexpr double infinity = std::numeric_limits<double>::infinity();
 /** @brief What the single precision of a LaserScan may add to the angle of a
  * ray. */
 constexpr double rounding_rad = 1e-6;
+/** @brief What rounding may add to a length of a few metres. */
+constexpr double rounding_m = 1e-9;
 
 constexpr std::size_t ray_count = 360;
 /** @brief The rays of a sensor that sees 270 degrees, one degree apart. */
@@ -124,6 +127,22 @@ TEST(ScanLayout, RaysOutsideTheFieldOfViewAreMissing)
 
   expectEachRayAtItsAngle(numberedScan(
     -half_view_rad, raySpacing(ray_count), narrow_ray_count), ray_count);
+}
+
+/** @brief The rays in view are the laid-out rays to which a ray of the scan
+ * goes, whether it has a range or not, wherever the scan begins. */
+TEST(ScanLayout, RaysInViewAreThoseOfTheSensor)
+{
+  SensorScan without_ranges =
+    numberedScan(0.0, raySpacing(ray_count), narrow_ray_count);
+  std::ranges::fill(without_ranges.ranges, infinity);
+  const SensorScan whole =
+    numberedScan(-pi, raySpacing(ray_count), ray_count);
+
+  EXPECT_EQ(layOutScan(without_ranges, ray_count).rays_in_view,
+    narrow_ray_count);
+  EXPECT_EQ(layOutScan(whole, ray_count).rays_in_view, ray_count);
+  EXPECT_EQ(layOutScan(whole, ray_count / 2).rays_in_view, ray_count / 2);
 }
 
 /**
@@ -216,6 +235,187 @@ TEST(ScanLayout, RangesOutsideTheLimitsAreMissing)
   for (std::size_t ray = valid.size(); ray < laid_out.size(); ++ray)
   {
     EXPECT_TRUE(isMissing(laid_out[ray])) << "ray " << ray;
+  }
+}
+
+/** @brief The time of one turn of a scanner, in seconds. */
+constexpr double turn_s = 0.1;
+
+/** @brief Returns the times of the rays of one turn around its middle, for a
+ * scanner that turns counter-clockwise or clockwise. */
+RayTimes timesAroundMiddle(bool is_clockwise)
+{
+  const double sign = is_clockwise ? -1.0 : 1.0;
+  return {-sign * 0.5 * turn_s,
+    sign * turn_s / static_cast<double>(ray_count)};
+}
+
+/** @brief A sensor that stands still keeps its scan as it came, with its
+ * missing rays. */
+TEST(ScanFromOnePose, KeepsScanOfStandingSensor)
+{
+  std::vector<double> scan =
+    scanAt({2.6, 1.9, 0.4}, irregularRoom(), ray_count);
+  scan[ray_count / 3] = infinity;
+
+  EXPECT_EQ(scanFromOnePose(scan, {0.0, 0.0, 0.0}, timesAroundMiddle(false)),
+    scan);
+}
+
+/** @brief A motion of a sensor and the way its scanner turns. */
+struct Sweep
+{
+  /** @brief The motion in one second, in the frame of the sensor. */
+  Pose velocity;
+  bool is_clockwise;
+};
+
+class ScanOfMovingSensor : public ::testing::TestWithParam<Sweep>
+{
+};
+
+/**
+ * @brief A scan that was taken ray by ray from a moving sensor becomes the scan
+ * of the sensor standing at its pose at the time 0, which the cast gives.
+ *
+ * @details An end-point moves by at most half a ray spacing s along its wall.
+ * On a wall with the relative slope t the second derivative of the range r is
+ * `r * (1 + 2 * t^2)`. The step along the slope leaves an eighth of it times
+ * s^2, and the slope itself is off by half of it times s, which counts over
+ * half a spacing. Both together stay below half of it times s^2. The motion
+ * from one ray to the next changes the slope too, by at most the change of the
+ * range over that time. Within two rays of a corner the slope can be that of
+ * the other wall. Between the last ray and the first one the sensor has moved
+ * for a whole turn, so there the slope can be wrong too. In both places the
+ * bound is the largest change between two rays.
+ *
+ * The bearing of an end-point changes by at most an angle b. Around the turn
+ * that change rises and falls at most twice, so the end-points leave at most
+ * the angle 4 * b empty.
+ */
+TEST_P(ScanOfMovingSensor, BecomesScanOfStandingSensor)
+{
+  const auto [velocity, is_clockwise] = GetParam();
+  const Pose pose{2.6, 1.9, 0.4};
+  const Polygon room = irregularRoom();
+  const RayTimes times = timesAroundMiddle(is_clockwise);
+  const std::vector<double> swept = sweptScan([&](double time_s)
+    {
+      return compose(pose, {time_s * velocity.x, time_s * velocity.y,
+        time_s * velocity.heading});
+    }, times, room, ray_count);
+  const double spacing_rad = raySpacing(ray_count);
+  const double speed_m_s = std::hypot(velocity.x, velocity.y);
+  const double ray_s = std::abs(times.spacing_s);
+  const std::vector<double> expected = scanAt(pose, room, ray_count);
+  const double most_moved_rad = 0.5 * turn_s * (std::abs(velocity.heading) +
+    speed_m_s / std::ranges::min(expected));
+
+  const std::vector<double> still = scanFromOnePose(swept, velocity, times);
+
+  ASSERT_EQ(still.size(), ray_count);
+  std::size_t missing_count = 0;
+  double swept_error_m = 0.0;
+  double still_error_m = 0.0;
+  for (std::size_t ray = 0; ray < ray_count; ++ray)
+  {
+    if (isMissing(still[ray]))
+    {
+      ++missing_count;
+      continue;
+    }
+    double change_m = 0.0;
+    for (std::size_t j = ray + ray_count - 2; j < ray + ray_count + 2; ++j)
+    {
+      change_m = std::max(change_m, std::abs(
+        expected[(j + 1) % ray_count] - expected[j % ray_count]));
+    }
+    const double bearing = rayBearing(ray, ray_count, pose.heading);
+    const bool is_beside_corner = std::ranges::any_of(room,
+      [&](const Point& corner)
+      {
+        return std::abs(wrapAngle(std::atan2(corner.y - pose.y,
+          corner.x - pose.x) - bearing)) < 2.0 * spacing_rad;
+      });
+    const double from_first_ray_rad = spacing_rad *
+      static_cast<double>(std::min(ray, ray_count - ray));
+    const bool is_beside_first_ray =
+      from_first_ray_rad < most_moved_rad + 2.0 * spacing_rad;
+    const double range = expected[ray];
+    const double slope = change_m / (range * spacing_rad);
+    const double curve_m =
+      0.5 * range * (1.0 + 2.0 * slope * slope) * spacing_rad * spacing_rad;
+    const double motion_m = ray_s * (speed_m_s * std::hypot(1.0, slope) +
+      std::abs(velocity.heading) * range * slope);
+    EXPECT_NEAR(still[ray], range,
+      (is_beside_corner || is_beside_first_ray ? change_m : curve_m) +
+      motion_m) << "ray " << ray;
+    swept_error_m = std::max(swept_error_m, std::abs(swept[ray] - range));
+    still_error_m = std::max(still_error_m, std::abs(still[ray] - range));
+  }
+  EXPECT_LT(still_error_m, swept_error_m);
+
+  EXPECT_LE(static_cast<double>(missing_count),
+    1.0 + 4.0 * most_moved_rad / spacing_rad);
+}
+
+INSTANTIATE_TEST_SUITE_P(Sweeps, ScanOfMovingSensor, ::testing::Values(
+  Sweep{{1.5, 0.0, 0.0}, false}, Sweep{{1.5, 0.0, 0.0}, true},
+  Sweep{{0.0, -1.0, 0.0}, false}, Sweep{{0.0, 0.0, 1.0}, false},
+  Sweep{{0.0, 0.0, 1.0}, true}, Sweep{{0.0, 0.0, -1.0}, false},
+  Sweep{{1.0, 0.3, 0.8}, false}, Sweep{{1.0, 0.3, 0.8}, true}));
+
+/** @brief When every ray was taken at one instant, after a turn by a whole
+ * number of rays, the scan moves on by that number, and its missing ray moves
+ * with it. */
+TEST(ScanFromOnePose, TurnsScanAndItsMissingRay)
+{
+  const std::size_t turned_rays = 7;
+  const std::size_t missing_ray = 50;
+  std::vector<double> scan =
+    scanAt({2.6, 1.9, 0.4}, irregularRoom(), ray_count);
+  scan[missing_ray] = infinity;
+  const Pose velocity{0.0, 0.0,
+    static_cast<double>(turned_rays) * raySpacing(ray_count)};
+
+  const std::vector<double> still = scanFromOnePose(scan, velocity, {1.0, 0.0});
+
+  for (std::size_t ray = 0; ray < ray_count; ++ray)
+  {
+    const std::size_t moved = (ray + turned_rays) % ray_count;
+    if (ray == missing_ray)
+    {
+      EXPECT_TRUE(isMissing(still[moved]));
+      continue;
+    }
+    EXPECT_NEAR(still[moved], scan[ray], rounding_m) << "ray " << ray;
+  }
+}
+
+/**
+ * @brief The nearer of two end-points on one ray counts, and a ray to which no
+ * end-point goes is missing. The sensor turns by one ray spacing from each ray
+ * to the next, so that ray i and the ray half a turn after it both go to ray
+ * 2 * i, and none goes to a ray with an odd number.
+ */
+TEST(ScanFromOnePose, TakesNearerOfTwoEndPointsOnOneRay)
+{
+  const double near_m = 1.0;
+  const double far_m = 2.0;
+  const std::size_t half_turn = ray_count / 2;
+  std::vector<double> scan(ray_count, far_m);
+  std::fill(scan.begin() + half_turn / 2,
+    scan.begin() + half_turn / 2 + half_turn, near_m);
+  std::fill(scan.begin(), scan.begin() + half_turn / 4, infinity);
+
+  const std::vector<double> still =
+    scanFromOnePose(scan, {0.0, 0.0, raySpacing(ray_count)}, {0.0, 1.0});
+
+  for (std::size_t ray = 0; ray < half_turn; ++ray)
+  {
+    EXPECT_NEAR(still[2 * ray], std::min(scan[ray], scan[ray + half_turn]),
+      rounding_m) << "ray " << 2 * ray;
+    EXPECT_TRUE(isMissing(still[2 * ray + 1])) << "ray " << 2 * ray + 1;
   }
 }
 
