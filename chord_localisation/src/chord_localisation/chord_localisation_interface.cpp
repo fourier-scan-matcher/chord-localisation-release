@@ -70,6 +70,9 @@ constexpr int slow_interval_ms = 10000;
 
 constexpr double milliseconds_per_second = 1000.0;
 
+/** @brief A whole turn, in radians. */
+constexpr double whole_turn_rad = 2.0 * std::numbers::pi;
+
 /** @brief The least squared length of a quaternion that gives a rotation. */
 constexpr double least_squared_norm = 1e-9;
 
@@ -95,6 +98,12 @@ constexpr std::size_t rays_per_period = 2;
  * ray from the next. */
 constexpr double greatest_first_angle_rad = 4.0 * std::numbers::pi;
 
+/** @brief The most intervals between two stamps that the rays of one scan may
+ * take. Right times gave up to 1.59 intervals, with a driver whose stamps
+ * jitter. With wrong times, the odometry of one simulated drive held at 2
+ * intervals and ran away at 2.5 (all measured). */
+constexpr double greatest_sweep_intervals = 2.0;
+
 using Clock = std::chrono::steady_clock;
 
 double secondsSince(const Clock::time_point& start)
@@ -113,6 +122,124 @@ Pose inverseOf(const Pose& pose)
 Pose poseOnSensor(const WholeTurnScan& laid_out)
 {
   return {0.0, 0.0, laid_out.turn_rad};
+}
+
+/** @brief A scan as the matcher takes it, with the times of its rays. */
+struct TimedScan
+{
+  WholeTurnScan laid_out;
+  RayTimes ray_times;
+};
+
+/**
+ * @brief Lays a scan out over a whole turn, and gives the times of its rays,
+ * counted from its first ray.
+ *
+ * With 0 for the time between two rays, the layout is that of `layOutScan`, and
+ * all times are 0. Otherwise the first ray of the scan becomes ray 0, or the
+ * last ray when the scan runs clockwise. The layout is then turned by whatever
+ * angle that takes.
+ *
+ * @param[in] scan             The scan.
+ * @param[in] time_increment_s The time from one ray of the scan to the next.
+ * @param[in] ray_count        The number of rays of the whole turn.
+ *
+ * @details `RayTimes` is one line over all laid-out rays. A scan that started
+ * between two of them would break it there by the time of a whole turn. So the
+ * angles are turned until the first ray lies where the line begins, and the
+ * layout is turned back by as much.
+ */
+TimedScan layOutWithTimes(SensorScan scan, double time_increment_s,
+  std::size_t ray_count)
+{
+  if (time_increment_s == 0.0)
+  {
+    return {layOutScan(scan, ray_count), {}};
+  }
+  const double spacing_rad = whole_turn_rad / static_cast<double>(ray_count);
+  const double spacing_s = time_increment_s * spacing_rad / scan.spacing_rad;
+  const double first_ray =
+    scan.spacing_rad < 0.0 ? static_cast<double>(ray_count) - 1.0 : 0.0;
+  const double turn_rad =
+    scan.first_angle_rad + std::numbers::pi - first_ray * spacing_rad;
+
+  scan.first_angle_rad -= turn_rad;
+  WholeTurnScan laid_out = layOutScan(scan, ray_count);
+  laid_out.turn_rad += turn_rad;
+  return {std::move(laid_out), {-first_ray * spacing_s, spacing_s}};
+}
+
+/** @brief Returns a pose, or a velocity, in the mirror image of its plane. */
+Pose mirrored(const Pose& pose)
+{
+  return {pose.x, -pose.y, -pose.heading};
+}
+
+/**
+ * @brief Returns the constant velocity, in the frame that moves, that gives a
+ * motion in a time.
+ *
+ * @details A frame that turns goes along an arc. The chord of the arc points
+ * the way the frame moves after half of the turn, so the motion is turned back
+ * by that half. This takes the chord to be as long as the arc. The chord is
+ * shorter by a share of the squared turn over 24, which is 0.04 % at 0.1 rad.
+ */
+Pose velocityOf(const Pose& motion, double duration_s)
+{
+  const Pose chord = between({0.0, 0.0, 0.5 * motion.heading}, motion);
+  return {chord.x / duration_s, chord.y / duration_s,
+    motion.heading / duration_s};
+}
+
+/** @brief Returns the motion that a constant velocity gives in a time, which is
+ * the way back from `velocityOf`. */
+Pose motionOf(const Pose& velocity, double time_s)
+{
+  const double half_turn = 0.5 * time_s * velocity.heading;
+  return compose({0.0, 0.0, half_turn},
+    {time_s * velocity.x, time_s * velocity.y, half_turn});
+}
+
+/**
+ * @brief Returns the pose of the sensor at the stamp of a scan, from its pose
+ * in the middle of that scan.
+ *
+ * @param[in] previous     The last pose at a stamp.
+ * @param[in] in_middle    The pose in the middle of the scan.
+ * @param[in] interval_s   The time from the last pose to the stamp.
+ * @param[in] half_sweep_s The time from the stamp to the middle of the scan.
+ *
+ * @details The sensor goes back along the arc that led from the last pose to
+ * the middle. When the stamp is not later than the last one, no velocity is
+ * known, and the pose in the middle stands for that at the stamp.
+ */
+Pose poseAtStamp(const Pose& previous, const Pose& in_middle,
+  double interval_s, double half_sweep_s)
+{
+  if (half_sweep_s == 0.0 || interval_s <= 0.0)
+  {
+    return in_middle;
+  }
+  const Pose velocity =
+    velocityOf(between(previous, in_middle), interval_s + half_sweep_s);
+  return compose(in_middle, motionOf(velocity, -half_sweep_s));
+}
+
+/** @brief Returns the time from the first ray of a scan to the last, in
+ * seconds, from the time between two rays. */
+double sweepOf(const sensor_msgs::msg::LaserScan& scan,
+  double time_increment_s)
+{
+  return (static_cast<double>(scan.ranges.size()) - 1.0) * time_increment_s;
+}
+
+/** @brief Returns the ranges of a laid-out scan as the sensor would have taken
+ * them standing still at the first ray, from its velocity in its own frame. */
+std::vector<double> stillRanges(const TimedScan& scan, const Pose& velocity)
+{
+  const Pose along_scan = between(poseOnSensor(scan.laid_out), velocity);
+  return scanFromOnePose(scan.laid_out.ranges,
+    {along_scan.x, along_scan.y, velocity.heading}, scan.ray_times);
 }
 
 /** @brief Returns the least number of rays at which a schedule can be
@@ -301,10 +428,15 @@ SensorScan seenFromAbove(SensorScan scan)
 }
 
 /** @brief Returns why the rays of a scan cannot be laid out by their angles and
- * matched with a schedule, or an empty string when they can. */
-std::string anglesProblemOf(const SensorScan& scan,
+ * times and matched with a schedule, or an empty string when they can. */
+std::string raysProblemOf(const SensorScan& scan, double time_increment_s,
   const std::vector<std::size_t>& schedule)
 {
+  if (!std::isfinite(time_increment_s))
+  {
+    return std::format("the scan carries time_increment {}, which is not a "
+      "finite time", time_increment_s);
+  }
   if (!(std::abs(scan.first_angle_rad) <= greatest_first_angle_rad))
   {
     return std::format("the scan carries angle_min {}, which is not an angle "
@@ -452,6 +584,7 @@ Interface::Interface(const rclcpp::NodeOptions& options)
   mode_ = readMode();
   estimate_settings_ = readEstimateSettings(mode_);
   size_scan_ = readSizeOfScan();
+  corrects_sweep_ = get_parameter("corrects_sweep").as_bool();
 
   const std::int64_t seed = get_parameter("rng_seed").as_int();
   restart_engine_.seed(seed == 0 ? std::random_device{}() :
@@ -552,11 +685,13 @@ void Interface::correctOnce(
  * @details The match gives the pose of the laid-out scan, which is turned
  * against the sensor. The way from the estimate of the robot to the start of
  * the match, and from its result back to the robot, leads over the pose of the
- * sensor.
+ * sensor. The scan and the estimate can have different stamps, so the pose of
+ * the sensor goes back to the stamp of the scan before the match, and forward
+ * to that of the estimate after it.
  *
- * For a sensor mounted upside down, the angles of its rays are taken as seen
- * from above. The layout reads each ray by its angle, so the scan of such a
- * sensor needs nothing else.
+ * For a sensor mounted upside down, the angles of its rays and its velocity are
+ * taken as seen from above. The layout reads each ray by its angle, so the scan
+ * of such a sensor needs nothing else.
  */
 Interface::Correction Interface::correctFrom(
   const geometry_msgs::msg::PoseWithCovarianceStamped& estimate)
@@ -586,8 +721,9 @@ Interface::Correction Interface::correctFrom(
   }
 
   const SensorScan as_sent = sensorScanOf(*scan);
-  if (const std::string problem =
-      anglesProblemOf(as_sent, estimate_settings_.schedule);
+  const double time_increment_s = corrects_sweep_ ? scan->time_increment : 0.0;
+  if (const std::string problem = raysProblemOf(as_sent, time_increment_s,
+      estimate_settings_.schedule);
     !problem.empty())
   {
     return refused(problem);
@@ -620,6 +756,11 @@ Interface::Correction Interface::correctFrom(
     return refused("the estimate is stamped before zero, which a ROS time "
       "cannot hold");
   }
+  if (scan->header.stamp.sec < 0)
+  {
+    return refused("the scan is stamped before zero, which a ROS time cannot "
+      "hold");
+  }
 
   const rclcpp::Time stamp(estimate.header.stamp);
   geometry_msgs::msg::TransformStamped placement;
@@ -644,8 +785,19 @@ Interface::Correction Interface::correctFrom(
 
   const Pose sensor_on_robot{placement.transform.translation.x,
     placement.transform.translation.y, *placement_yaw};
-  const SensorScan sensor_scan = isUpsideDown(placement.transform.rotation) ?
-    seenFromAbove(as_sent) : as_sent;
+  const bool is_upside_down = isUpsideDown(placement.transform.rotation);
+  const SensorScan sensor_scan =
+    is_upside_down ? seenFromAbove(as_sent) : as_sent;
+  std::optional<Pose> velocity = velocityDuring(*scan, time_increment_s);
+  const bool holds_at_stamp = corrects_sweep_ &&
+    (velocity || sweepOf(*scan, time_increment_s) == 0.0);
+  Pose motion =
+    holds_at_stamp ? motionToEstimate(*scan, stamp) : Pose{0.0, 0.0, 0.0};
+  if (is_upside_down)
+  {
+    motion = mirrored(motion);
+    velocity = velocity ? std::optional(mirrored(*velocity)) : std::nullopt;
+  }
   const Pose estimated_base{position.x, position.y, *estimate_yaw};
 
   const std::lock_guard<std::mutex> lock(matcher_mutex_);
@@ -656,18 +808,25 @@ Interface::Correction Interface::correctFrom(
 
   const std::size_t ray_count =
     size_scan_ > 0 ? size_scan_ : raysPerTurn(sensor_scan.spacing_rad);
-  const WholeTurnScan laid_out = layOutScan(sensor_scan, ray_count);
-  const Pose scan_on_robot = compose(sensor_on_robot, poseOnSensor(laid_out));
-  const Pose initial = compose(estimated_base, scan_on_robot);
+  const TimedScan timed_scan =
+    layOutWithTimes(sensor_scan, time_increment_s, ray_count);
+  const WholeTurnScan& laid_out = timed_scan.laid_out;
+  const Pose scan_on_sensor = poseOnSensor(laid_out);
+  const Pose estimated_sensor = compose(
+    compose(estimated_base, sensor_on_robot), inverseOf(motion));
+  const Pose initial = compose(estimated_sensor, scan_on_sensor);
   if (!isInside(initial, *map))
   {
-    return refused("the estimate places the sensor outside the free space of "
-      "the map");
+    const bool was_moved =
+      motion.x != 0.0 || motion.y != 0.0 || motion.heading != 0.0;
+    return refused(std::string("the estimate places the sensor outside the "
+      "free space of the map") +
+      (was_moved ? ", at the stamp of the scan" : ""));
   }
 
   const Clock::time_point match_start = Clock::now();
-  const std::optional<Estimate> matched =
-    match(laid_out.ranges, *map, initial);
+  const std::optional<Estimate> matched = match(velocity ?
+    stillRanges(timed_scan, *velocity) : laid_out.ranges, *map, initial);
   const double execution_time = secondsSince(match_start);
   if (!matched)
   {
@@ -691,15 +850,17 @@ Interface::Correction Interface::correctFrom(
     boundRemarkOf(initial, matched->pose, estimate_settings_);
   warnOfBound(bound_remark);
 
+  const Pose sensor_at_scan =
+    compose(matched->pose, inverseOf(scan_on_sensor));
+  const Pose corrected_sensor = compose(sensor_at_scan, motion);
   const Pose corrected_base =
-    compose(matched->pose, inverseOf(scan_on_robot));
-  const Pose corrected_sensor = compose(corrected_base, sensor_on_robot);
+    compose(corrected_sensor, inverseOf(sensor_on_robot));
 
   std::optional<Eigen::Matrix3d> covariance;
   if (publishes_match_covariance_)
   {
     covariance = matched->covariance ?
-      carriedCovariance(*matched->covariance, corrected_sensor,
+      carriedCovariance(*matched->covariance, sensor_at_scan,
         corrected_base) :
       covarianceOfBounds(estimate_settings_);
   }
@@ -723,10 +884,10 @@ Interface::Correction Interface::correctFrom(
 }
 
 /** @details The defaults of the settings of the estimate and of the odometry
- * are those of the library. The descriptions give no range of values, because
- * `rclcpp` checks a range for every parameter, also for those of the mode that
- * is not running. Every parameter is read once, at start, so none can be set
- * later. */
+ * are those of the library, apart from `corrects_sweep`, which is on in the
+ * node. The descriptions give no range of values, because `rclcpp` checks a
+ * range for every parameter, also for those of the mode that is not running.
+ * Every parameter is read once, at start, so none can be set later. */
 void Interface::declareParameters()
 {
   const std::string name = get_name();
@@ -765,6 +926,10 @@ void Interface::declareParameters()
   declare("size_scan", 0,
     "The number of rays that a scan is matched at. 0 takes that of a whole "
     "turn at the angle between the rays of the scan.");
+  declare("corrects_sweep", true,
+    "Corrects a scan for the motion of the sensor during its turn, from the "
+    "time_increment of the scan. In amelioration mode it also carries the "
+    "corrected pose from the stamp of the scan to that of the estimate.");
   declare("xy_bound", estimate.bound_xy_m,
     "The bound of the estimate around its start along x and y, in metres.");
   declare("t_bound", estimate.bound_heading_rad,
@@ -775,7 +940,7 @@ void Interface::declareParameters()
     "The seed of the poses of the restarts. 0 draws it from hardware "
     "entropy.");
   declare("range_noise", 0.0,
-    "The standard deviation of the noise of a range, in metres. With 0 a "
+    "The standard deviation of the noise of a range, in metres. With 0.0 a "
     "match has no acceptance test and no restart.");
 
   declare("schedule", std::vector<std::int64_t>(estimate.schedule.begin(),
@@ -830,20 +995,30 @@ void Interface::declareParameters()
   declare("keyframe_angle", odometry.keyframe_angle_rad,
     "Odometry mode. A scan turned this far from the keyframe becomes the new "
     "one, in radians.");
+  declare("keyframe_overlap", odometry.keyframe_overlap,
+    "Odometry mode. A scan becomes the new keyframe when a lower share of its "
+    "rays with a range counts in its match. 0 switches this rule off.");
+  declare("keyframe_seen_share", odometry.keyframe_seen_share,
+    "Odometry mode. The first keyframe has a range on at least this share of "
+    "the rays of the sensor, or ranges on all sides of it. 0 switches this "
+    "rule off.");
+  declare("keyframe_replacement_share", odometry.keyframe_replacement_share,
+    "Odometry mode. A scan replaces the keyframe only when it has at least "
+    "this share of the number of ranges of the keyframe. 0 switches this rule "
+    "off.");
   declare("start_from_previous_motion", odometry.start_from_previous_motion,
     "Odometry mode. Starts a match where the previous motion leads when it is "
     "continued, and not at the keyframe.");
   declare("start_from_wheel_odometry", odometry.start_from_wheel_odometry,
     "Odometry mode. Starts a match where the motion of the wheel odometry "
     "leads.");
-  declare("odom_frame_id", "odom",
-    "Odometry mode. The frame of the wheel odometry.");
+  declare("odom_frame_id", "odom", "The frame of the wheel odometry.");
   declare("max_speed", odometry.max_speed_m_s,
-    "Odometry mode. The fastest the sensor can move, in metres per second. 0 "
-    "sets no limit.");
+    "Odometry mode. The fastest the sensor can move, in metres per second. "
+    "0.0 sets no limit.");
   declare("max_turn_rate", odometry.max_turn_rate_rad_s,
-    "Odometry mode. The fastest the sensor can turn, in radians per second. 0 "
-    "sets no limit.");
+    "Odometry mode. The fastest the sensor can turn, in radians per second. "
+    "0.0 sets no limit.");
   declare("initial_pose_topic", name + "/initial_pose",
     "Odometry mode. Where an initial pose may be given.");
   declare("path_estimate_topic", name + "/path_estimate",
@@ -949,6 +1124,37 @@ std::optional<Estimate> Interface::match(const std::vector<double>& scan,
   return estimatorFor(scan.size()).match(scan, reference, initial,
     range_difference_m_, uniformRestarts(initial, reference,
       estimate_settings_, restart_engine_));
+}
+
+std::optional<Pose> Interface::motionOfSensor(
+  const std::string& sensor_frame_id, const tf2::TimePoint& from,
+  const tf2::TimePoint& to, const std::string& consequence)
+{
+  const std::optional<Pose> before =
+    sensorInWheelOdometry(sensor_frame_id, from, consequence);
+  if (!before)
+  {
+    return std::nullopt;
+  }
+  const std::optional<Pose> after =
+    sensorInWheelOdometry(sensor_frame_id, to, consequence);
+  return after ? std::optional(between(*before, *after)) : std::nullopt;
+}
+
+/** @details The motion goes backwards when the estimate is older than the
+ * scan. */
+Pose Interface::motionToEstimate(const sensor_msgs::msg::LaserScan& scan,
+  const rclcpp::Time& stamp)
+{
+  const Pose no_motion{0.0, 0.0, 0.0};
+  if (rclcpp::Time(scan.header.stamp) == stamp)
+  {
+    return no_motion;
+  }
+  return motionOfSensor(scan.header.frame_id,
+    tf2_ros::fromMsg(scan.header.stamp), tf2_ros::fromRclcpp(stamp),
+    "the corrected pose is the one at the stamp of the scan")
+    .value_or(no_motion);
 }
 
 void Interface::publishCorrectedPose(
@@ -1170,12 +1376,19 @@ OdometrySettings Interface::readOdometrySettings() const
   OdometrySettings settings;
   settings.keyframe_distance_m = readNotNegative("keyframe_distance");
   settings.keyframe_angle_rad = readNotNegative("keyframe_angle");
+  settings.keyframe_overlap = readShare("keyframe_overlap");
+  settings.keyframe_seen_share = readShare("keyframe_seen_share");
+  settings.keyframe_replacement_share =
+    readShare("keyframe_replacement_share");
   settings.start_from_previous_motion =
     get_parameter("start_from_previous_motion").as_bool();
   settings.start_from_wheel_odometry =
     get_parameter("start_from_wheel_odometry").as_bool();
+  settings.match_reach_m = readNotNegative("xy_bound");
+  settings.match_reach_rad = readNotNegative("t_bound");
   settings.max_speed_m_s = readNotNegative("max_speed");
   settings.max_turn_rate_rad_s = readNotNegative("max_turn_rate");
+  settings.corrects_sweep = corrects_sweep_;
   return settings;
 }
 
@@ -1222,6 +1435,16 @@ rclcpp::QoS Interface::readScanQos() const
       "\"" + reliability + "\"");
   }
   return reliability == "best_effort" ? qos.best_effort() : qos.reliable();
+}
+
+double Interface::readShare(const std::string& name) const
+{
+  const double value = get_parameter(name).as_double();
+  if (!(value >= 0.0 && value <= 1.0))
+  {
+    refuse(std::format("{} must be between 0 and 1, got {}", name, value));
+  }
+  return value;
 }
 
 std::size_t Interface::readSizeOfScan() const
@@ -1278,6 +1501,18 @@ void Interface::refuse(const std::string& problem) const
  * that turn, and the pose that comes out is turned back. The pose of the sensor
  * then lies in the frame of the first laid-out scan, and the motion between two
  * such poses is what the sensor did, whatever the turns are.
+ *
+ * `odometry_` corrects a scan by the motion between its last two poses. It gets
+ * the times of the rays counted from the middle of the scan, and its pose holds
+ * there. An error of that motion then moves the early rays one way and the late
+ * rays the other way, and hardly moves the pose. Counted from the stamp, all
+ * rays would move the same way, and the error would grow from scan to scan. The
+ * pose at the stamp is worked out afterwards, and `odometry_` never sees it.
+ *
+ * A scan that takes far longer than the time since the stamp of the scan before
+ * it has wrong ray times or an uneven stamp, and is matched without its times.
+ * The first scan has no scan before it, so its wrong times show at the second
+ * one. Its pose, placed in the middle of the scan, then goes back to its stamp.
  */
 void Interface::scanCallback(sensor_msgs::msg::LaserScan::ConstSharedPtr scan)
 {
@@ -1302,8 +1537,10 @@ void Interface::scanCallback(sensor_msgs::msg::LaserScan::ConstSharedPtr scan)
   }
 
   const SensorScan sensor_scan = sensorScanOf(*scan);
-  if (const std::string problem =
-      anglesProblemOf(sensor_scan, estimate_settings_.schedule);
+  const double given_increment_s =
+    corrects_sweep_ ? scan->time_increment : 0.0;
+  if (const std::string problem = raysProblemOf(sensor_scan, given_increment_s,
+      estimate_settings_.schedule);
     !problem.empty())
   {
     RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), slow_interval_ms,
@@ -1314,7 +1551,9 @@ void Interface::scanCallback(sensor_msgs::msg::LaserScan::ConstSharedPtr scan)
   std::optional<Pose> wheel_pose;
   if (start_from_wheel_odometry_)
   {
-    wheel_pose = sensorInWheelOdometry(*scan);
+    wheel_pose = sensorInWheelOdometry(scan->header.frame_id,
+      tf2_ros::fromMsg(scan->header.stamp),
+      "this match does not start from the wheel odometry");
   }
 
   const std::lock_guard<std::mutex> lock(matcher_mutex_);
@@ -1324,9 +1563,27 @@ void Interface::scanCallback(sensor_msgs::msg::LaserScan::ConstSharedPtr scan)
     return;
   }
 
+  const rclcpp::Time stamp(scan->header.stamp);
+  const double scan_interval =
+    previous_stamp_ ? (stamp - *previous_stamp_).seconds() : 0.0;
+  const double given_sweep_s = sweepOf(*scan, given_increment_s);
+  const bool has_wrong_times = scan_interval > 0.0 &&
+    given_sweep_s > greatest_sweep_intervals * scan_interval;
+  if (has_wrong_times)
+  {
+    RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), slow_interval_ms,
+      "This scan takes %.3f s by its time_increment, but it came %.3f s after "
+      "the scan before it, so it is matched as it came. Check the "
+      "time_increment, which has to be in seconds, and the stamps",
+      given_sweep_s, scan_interval);
+    previous_sensor_time_ = std::min(previous_sensor_time_, *previous_stamp_);
+  }
+  const double time_increment_s = has_wrong_times ? 0.0 : given_increment_s;
+
   const std::size_t ray_count =
     size_scan_ > 0 ? size_scan_ : raysPerTurn(sensor_scan.spacing_rad);
-  const WholeTurnScan laid_out = layOutScan(sensor_scan, ray_count);
+  const auto [laid_out, ray_times] =
+    layOutWithTimes(sensor_scan, time_increment_s, ray_count);
   if (std::ranges::all_of(laid_out.ranges, isMissing))
   {
     RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), slow_interval_ms,
@@ -1340,14 +1597,18 @@ void Interface::scanCallback(sensor_msgs::msg::LaserScan::ConstSharedPtr scan)
     wheel_pose = compose(*wheel_pose, scan_on_sensor);
   }
 
-  const rclcpp::Time stamp(scan->header.stamp);
+  const double half_sweep_s = 0.5 * sweepOf(*scan, time_increment_s);
+  scan_matches_.clear();
   const Clock::time_point match_start = Clock::now();
   const std::optional<Pose> matched = odometry_->process(
-    {stamp.seconds(), laid_out.ranges, wheel_pose});
+    {stamp.seconds(), laid_out.ranges, wheel_pose,
+      {ray_times.first_s - half_sweep_s, ray_times.spacing_s},
+      laid_out.rays_in_view});
   const double execution_time = secondsSince(match_start);
 
-  const double scan_interval = (stamp - previous_stamp_).seconds();
   previous_stamp_ = stamp;
+  const rclcpp::Time middle =
+    stamp + rclcpp::Duration::from_seconds(half_sweep_s);
 
   if (const std::optional<NoPose> reason = odometry_->reasonForNoPose())
   {
@@ -1355,7 +1616,7 @@ void Interface::scanCallback(sensor_msgs::msg::LaserScan::ConstSharedPtr scan)
     {
       size_scan_ = ray_count;
       previous_sensor_ = inverseOf(scan_on_sensor);
-      accepted_stamp_ = stamp;
+      previous_sensor_time_ = middle;
     }
     warnOfNoPose(*reason);
     return;
@@ -1373,32 +1634,51 @@ void Interface::scanCallback(sensor_msgs::msg::LaserScan::ConstSharedPtr scan)
       milliseconds_per_second * execution_time,
       milliseconds_per_second * scan_interval, ray_count);
   }
-  warnOfRestarts(*last_match_);
+  const StartedMatch& kept = odometry_->keptSecondMatch() ?
+    scan_matches_.back() : scan_matches_.front();
+  warnOfRestarts(*kept.estimate);
   warnOfBound(
-    boundRemarkOf(last_start_, last_match_->pose, estimate_settings_));
+    boundRemarkOf(kept.start, kept.estimate->pose, estimate_settings_));
+  if (std::isinf(kept.matched->spread_m))
+  {
+    RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), slow_interval_ms,
+      "Fewer than half of the rays of this scan with a range met a wall that "
+      "the keyframe saw, so the published pose may be wrong");
+  }
   if (odometry_->leftWheelsOut())
   {
     RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), slow_interval_ms,
-      "A match that started from the motion of the wheel odometry had no "
-      "result, so this scan was matched from the last pose instead. What the "
-      "sensor moved beyond xy_bound since the scan before is lost");
+      "The match that started from the motion of the wheel odometry had no "
+      "result, was faster than the limits or fitted worse, so this scan was "
+      "matched from the last pose instead. What the sensor moved beyond "
+      "xy_bound since the scan before is lost");
+  }
+  if (odometry_->leftPreviousMotionOut())
+  {
+    RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), slow_interval_ms,
+      "The match that started from the previous motion was faster than the "
+      "limits or fitted worse, so this scan was matched from the last pose "
+      "instead. What the sensor moved beyond xy_bound since the scan before "
+      "is lost");
   }
 
-  const Pose sensor = compose(*matched, inverseOf(scan_on_sensor));
+  const double interval = (stamp - previous_sensor_time_).seconds();
+  const Pose sensor = poseAtStamp(previous_sensor_,
+    compose(*matched, inverseOf(scan_on_sensor)), interval, half_sweep_s);
   const Pose increment = between(previous_sensor_, sensor);
-  const double keyframe_heading = matched->heading - last_match_->pose.heading;
+  const double keyframe_heading = matched->heading -
+    kept.estimate->pose.heading;
   accumulated_ = compose(accumulated_, increment);
   const MatchResult result{
     increment,
     accumulated_,
-    last_match_->covariance ?
-      turnedCovariance(*last_match_->covariance,
+    kept.estimate->covariance ?
+      turnedCovariance(*kept.estimate->covariance,
         keyframe_heading - previous_sensor_.heading) :
       covarianceOfBounds(estimate_settings_)};
 
-  const double interval = (stamp - accepted_stamp_).seconds();
   previous_sensor_ = sensor;
-  accepted_stamp_ = stamp;
+  previous_sensor_time_ = interval > 0.0 ? stamp : middle;
 
   publishTransform(result, stamp);
   publishOdometry(result, scan->header.frame_id, stamp, interval);
@@ -1410,37 +1690,44 @@ void Interface::scanCallback(sensor_msgs::msg::LaserScan::ConstSharedPtr scan)
  * image of what an upright one sees, and it moves through that image. In it, y
  * and the heading have the other sign. */
 std::optional<Pose> Interface::sensorInWheelOdometry(
-  const sensor_msgs::msg::LaserScan& scan)
+  const std::string& sensor_frame_id, const tf2::TimePoint& time,
+  const std::string& consequence)
 {
   const bool route_known = transform_buffer_->canTransform(odom_frame_id_,
-    scan.header.frame_id, tf2::TimePointZero);
+    sensor_frame_id, tf2::TimePointZero);
   const rclcpp::Duration timeout =
     route_known ? transform_timeout_ : rclcpp::Duration(0, 0);
 
   geometry_msgs::msg::TransformStamped placement;
   std::optional<double> yaw;
-  std::string problem = "its rotation carries no heading";
-  try
+  std::string problem =
+    "the stamp is zero, which tf2 takes for the newest time";
+  if (time != tf2::TimePointZero)
   {
-    placement = transform_buffer_->lookupTransform(odom_frame_id_,
-      scan.header.frame_id, rclcpp::Time(scan.header.stamp), timeout);
-    yaw = yawOf(placement.transform.rotation);
-  }
-  catch (const tf2::TransformException& exception)
-  {
-    problem = exception.what();
+    problem = "its rotation carries no heading";
+    try
+    {
+      placement = transform_buffer_->lookupTransform(odom_frame_id_,
+        sensor_frame_id, time, tf2_ros::fromRclcpp(timeout));
+      yaw = yawOf(placement.transform.rotation);
+    }
+    catch (const tf2::TransformException& exception)
+    {
+      problem = exception.what();
+    }
   }
   if (!yaw)
   {
     RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), slow_interval_ms,
-      "The sensor could not be placed in %s within %.3f s, so this match "
-      "does not start from the wheel odometry: %s", odom_frame_id_.c_str(),
-      timeout.seconds(), problem.c_str());
+      "The sensor could not be placed in %s within %.3f s, so %s: %s",
+      odom_frame_id_.c_str(), timeout.seconds(), consequence.c_str(),
+      problem.c_str());
     return std::nullopt;
   }
-  const double side = isUpsideDown(placement.transform.rotation) ? -1.0 : 1.0;
-  return Pose{placement.transform.translation.x,
-    side * placement.transform.translation.y, side * *yaw};
+  const Pose from_above{placement.transform.translation.x,
+    placement.transform.translation.y, *yaw};
+  return isUpsideDown(placement.transform.rotation) ? mirrored(from_above) :
+    from_above;
 }
 
 /** @details The subscription belongs to this node and lives as long as the
@@ -1545,6 +1832,10 @@ void Interface::setUpAmelioration()
     std::string() : readTopic("map_scan_topic");
 
   global_frame_id_ = readFrame("global_frame_id");
+  if (corrects_sweep_)
+  {
+    odom_frame_id_ = readFrame("odom_frame_id");
+  }
   robot_frame_id_ = readFrame("robot_frame_id");
   estimate_frame_id_ = readFrame("estimate_frame_id");
   correction_frame_id_ = readFrame("correction_frame_id");
@@ -1602,13 +1893,21 @@ void Interface::setUpOdometry()
       const std::vector<Keyframe>& keyframes, const Pose& start)
     {
       const Keyframe& keyframe = keyframes.front();
-      last_start_ = start;
-      last_match_ = match(scan, scanToReference(keyframe.scan, keyframe.pose,
-        estimate_settings_), start);
-      return last_match_ ? std::optional<Pose>(last_match_->pose) :
-        std::nullopt;
+      const Reference ring =
+        scanToReference(keyframe.scan, keyframe.pose, estimate_settings_);
+      StartedMatch& started =
+        scan_matches_.emplace_back(start, match(scan, ring, start));
+      if (started.estimate)
+      {
+        started.matched = matchedPoseOf(scan, *started.estimate,
+          !isInside(start, ring), estimate_settings_);
+      }
+      return started.matched;
     },
-    goesAroundSensor);
+    [this](const std::vector<double>& scan)
+    {
+      return hasWall(scanToReference(scan, {}, estimate_settings_));
+    });
 
   base_frame_id_ = get_parameter("base_frame_id").as_string();
   lo_frame_id_ = get_parameter("lo_frame_id").as_string();
@@ -1690,6 +1989,24 @@ void Interface::stop(
   response->message = std::string(nameOfMode(mode_)) + " stopped";
 }
 
+/** @details The velocity is taken to be the same during the whole scan. A scan
+ * of a single ray takes no time, so it has no velocity. */
+std::optional<Pose> Interface::velocityDuring(
+  const sensor_msgs::msg::LaserScan& scan, double time_increment_s)
+{
+  const double sweep_s = sweepOf(scan, time_increment_s);
+  if (sweep_s == 0.0)
+  {
+    return std::nullopt;
+  }
+
+  const tf2::TimePoint first_ray = tf2_ros::fromMsg(scan.header.stamp);
+  const std::optional<Pose> motion = motionOfSensor(scan.header.frame_id,
+    first_ray, first_ray + tf2::durationFromSec(sweep_s),
+    "this scan is matched as it came");
+  return motion ? std::optional(velocityOf(*motion, sweep_s)) : std::nullopt;
+}
+
 void Interface::warnOfBound(const std::string& remark)
 {
   if (!remark.empty())
@@ -1707,9 +2024,10 @@ void Interface::warnOfNoPose(const NoPose reason)
       return;
     case NoPose::unfit_first_scan:
       RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), slow_interval_ms,
-        "The first scan sees too little of a turn. Its end-points do not go "
-        "around the sensor, so no scan can be matched against it; waiting for "
-        "one that sees more");
+        "The first scan cannot be the keyframe, because it has no two "
+        "neighbouring rays with a range on the same wall or because it sees "
+        "less than keyframe_seen_share of the rays of the sensor; waiting for "
+        "one that can");
       return;
     case NoPose::no_match:
       RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), slow_interval_ms,
@@ -1731,7 +2049,8 @@ void Interface::warnOfRestarts(const Estimate& estimate)
   {
     RCLCPP_WARN(get_logger(),
       "The published pose fails the acceptance test after %zu restarts. It is "
-      "the one that fits best", estimate.restarts);
+      "the one that fits best of all the starts of its match",
+      estimate.restarts);
   }
   else if (estimate.restarts > 0)
   {

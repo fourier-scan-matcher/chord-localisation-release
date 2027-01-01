@@ -28,11 +28,15 @@
 #include <memory>
 #include <mutex>
 #include <numbers>
+#include <optional>
 #include <span>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include <fftw3.h>
+
+#include "chord_localisation/geometry.hpp"
 
 namespace chord_localisation
 {
@@ -88,6 +92,146 @@ void setPositionDerivatives(HarmonicJacobian& jacobian, Eigen::Index k,
   jacobian(k, 1) = Complex(-sum.imag(), sum.real());
 }
 
+/** @brief The ranges of three neighbouring rays, of which the last has no
+ * neighbour with a range beyond it. */
+struct EndOfRun
+{
+  double second_before;
+  double before;
+  double last;
+};
+
+/** @brief The slope of a wall at one ray, as ScanSlopes has it. */
+struct WallSlope
+{
+  double range;
+  double relative;
+};
+
+/**
+ * @brief Returns the slope at the last ray of a run of the straight wall
+ * through the end-points of the two rays before it. It returns nothing when the
+ * inverse of the range along the last ray to that wall differs from that of its
+ * own range by more than the noise explains, or when the noise hides whether
+ * the wall crosses that ray in front of the sensor at all.
+ *
+ * @details Along a straight wall the inverse of the range is a sine of the
+ * bearing. So two rays give it and its derivative at the third. The spacing is
+ * the angle from each ray to the next, and is negative when the bearing falls
+ * towards the last ray. The limit is that on the difference of two ranges. The
+ * difference from the wall has the noise of three. The noise of the inverse of
+ * a range is that of the range divided by the square of the range, so the limit
+ * does not grow with the distance to the wall. A wall that never crosses the
+ * ray has an inverse range of 0 or less there. So the inverse has to lie above
+ * 0 by more than the noise of the two rays that give it, or the slope, which
+ * is divided by it, is not known.
+ */
+std::optional<WallSlope> slopeAtEndOfWall(const EndOfRun& ranges,
+  double spacing_rad, double limit_m)
+{
+  const double inverse_last = 1.0 / ranges.last;
+  const double inverse_before = 1.0 / ranges.before;
+  const double inverse_second_before = 1.0 / ranges.second_before;
+  const double inverse_at_wall =
+    2.0 * std::cos(spacing_rad) * inverse_before - inverse_second_before;
+  const double by_last = std::pow(inverse_last, 2);
+  const double by_before =
+    2.0 * std::cos(spacing_rad) * std::pow(inverse_before, 2);
+  const double by_second_before = std::pow(inverse_second_before, 2);
+  const double range_limit_m = limit_m / change_deviations;
+  if (!(inverse_at_wall >
+    range_limit_m * std::hypot(by_before, by_second_before)))
+  {
+    return std::nullopt;
+  }
+  const double inverse_limit =
+    range_limit_m * std::hypot(by_last, by_before, by_second_before) +
+    edge_tolerance * inverse_last;
+  if (!(std::abs(inverse_last - inverse_at_wall) <= inverse_limit))
+  {
+    return std::nullopt;
+  }
+  const double wall_m = 1.0 / inverse_at_wall;
+  const double inverse_slope =
+    (inverse_at_wall * std::cos(spacing_rad) - inverse_before) /
+    std::sin(spacing_rad);
+  const double relative = -inverse_slope * wall_m;
+  return WallSlope{relative * wall_m, relative};
+}
+
+/** @brief Adds the slopes of a scan to slopes that are 0, as `limitedSlopes`
+ * describes them. With `all_known` no range may be infinite, and the loop then
+ * asks no ray whether it is. */
+template <bool all_known>
+void addSlopes(std::span<const double> ranges, double limit_m,
+  ScanSlopes& slopes)
+{
+  const std::size_t ray_count = ranges.size();
+  const double two_spacings_rad =
+    4.0 * std::numbers::pi / static_cast<double>(ray_count);
+  const double spacing_rad = 0.5 * two_spacings_rad;
+  const auto isKnown = [](double change)
+  {
+    return all_known || std::isfinite(change);
+  };
+  const auto sizeOf = [&](double change)
+  {
+    return isKnown(change) ? std::abs(change) : 0.0;
+  };
+
+  std::size_t ray_before = ray_count - 2;
+  std::size_t ray = ray_count - 1;
+  double before = ranges[ray] - ranges[ray_before];
+  double change = ranges[0] - ranges[ray];
+  for (std::size_t next = 0; next < ray_count; ++next)
+  {
+    const std::size_t after_next = next + 1 < ray_count ? next + 1 : 0;
+    const double after = ranges[after_next] - ranges[next];
+    if (isKnown(change))
+    {
+      const bool starts_run = !isKnown(before);
+      const bool ends_run = !isKnown(after);
+      const bool has_end_of_wall = starts_run != ends_run;
+      const std::optional<WallSlope> wall = !has_end_of_wall ? std::nullopt :
+        ends_run ?
+        slopeAtEndOfWall({ranges[ray_before], ranges[ray], ranges[next]},
+          spacing_rad, limit_m) :
+        slopeAtEndOfWall({ranges[after_next], ranges[next], ranges[ray]},
+          -spacing_rad, limit_m);
+      const double most = std::max({limit_m, sizeOf(before), sizeOf(after)});
+      const bool is_jump = !wall && std::abs(change) > most;
+      const double kept = is_jump ? std::copysign(most, change) : change;
+      const double relative = is_jump ?
+        kept / std::min(ranges[ray], ranges[next]) :
+        std::log(ranges[next] / ranges[ray]);
+      for (const auto& [side, beside] :
+        {std::pair(ray, before), std::pair(next, after)})
+      {
+        if (isKnown(beside))
+        {
+          slopes.range[side] += kept / two_spacings_rad;
+          slopes.relative[side] += relative / two_spacings_rad;
+          continue;
+        }
+        if (wall)
+        {
+          slopes.range[side] = wall->range;
+          slopes.relative[side] = wall->relative;
+        }
+        else if (!is_jump)
+        {
+          slopes.range[side] = kept / spacing_rad;
+          slopes.relative[side] = relative / spacing_rad;
+        }
+      }
+    }
+    before = change;
+    change = after;
+    ray_before = ray;
+    ray = next;
+  }
+}
+
 }  // namespace
 
 /** @brief The plan and the buffers of a transform. */
@@ -136,41 +280,30 @@ void HarmonicTransform::compute(std::span<const double> values,
 
 /**
  * @details Every change between two rays counts for one half at each of them.
- * The logarithm of the ratio is the relative change on a wall, where it makes
- * the central difference exact to the second order.
+ * The change to or from an infinite range is not finite, and is left out. The
+ * logarithm of the ratio is the relative change on a wall, where it makes the
+ * central difference exact to the second order.
+ *
+ * The range along a wall that is seen at a flat angle changes the most at its
+ * last ray, which has no change beyond it to compare with. So the two rays
+ * before that ray say whether it lies on their wall. When it does not, or when
+ * the run has two rays only, the only change of a ray counts for the whole
+ * there. It counts for nothing when it is cut, because no wall has the slope of
+ * a jump.
  */
 void limitedSlopes(std::span<const double> ranges, double limit_m,
   ScanSlopes& slopes)
 {
-  const std::size_t ray_count = ranges.size();
-  const double two_spacings_rad =
-    4.0 * std::numbers::pi / static_cast<double>(ray_count);
   std::ranges::fill(slopes.range, 0.0);
   std::ranges::fill(slopes.relative, 0.0);
-
-  double before = ranges[ray_count - 1] - ranges[ray_count - 2];
-  double change = ranges[0] - ranges[ray_count - 1];
-  std::size_t ray = ray_count - 1;
-  for (std::size_t next = 0; next < ray_count; ++next)
+  const bool all_known = std::ranges::all_of(ranges,
+    [](double range) { return std::isfinite(range); });
+  if (all_known)
   {
-    const std::size_t after_next = next + 1 < ray_count ? next + 1 : 0;
-    const double after = ranges[after_next] - ranges[next];
-    const double most =
-      std::max({limit_m, std::abs(before), std::abs(after)});
-    const bool is_jump = std::abs(change) > most;
-    const double kept = is_jump ? std::copysign(most, change) : change;
-    const double relative = is_jump ?
-      kept / std::min(ranges[ray], ranges[next]) :
-      std::log(ranges[next] / ranges[ray]);
-    for (const std::size_t side : {ray, next})
-    {
-      slopes.range[side] += kept / two_spacings_rad;
-      slopes.relative[side] += relative / two_spacings_rad;
-    }
-    before = change;
-    change = after;
-    ray = next;
+    addSlopes<true>(ranges, limit_m, slopes);
+    return;
   }
+  addSlopes<false>(ranges, limit_m, slopes);
 }
 
 /**
