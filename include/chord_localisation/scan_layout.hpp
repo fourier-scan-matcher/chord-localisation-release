@@ -25,6 +25,8 @@
 #include <span>
 #include <vector>
 
+#include "chord_localisation/geometry.hpp"
+
 namespace chord_localisation
 {
 
@@ -54,10 +56,15 @@ struct WholeTurnScan
   /** @brief The ranges, counter-clockwise. A missing one is infinite. */
   std::vector<double> ranges;
   /** @brief The angle by which ray 0 lies off the direction straight behind the
-   * sensor, counter-clockwise, in radians. It is at most half the angle between
-   * two rays. The matcher takes ray 0 as straight behind, so it sees a sensor
-   * whose heading is that of the real one plus this angle. */
+   * sensor, counter-clockwise, in radians. The matcher takes ray 0 as straight
+   * behind, so it sees a sensor whose heading is that of the real one plus this
+   * angle. `wholeTurnScan` gives at most half the angle between two rays, and a
+   * caller may set any other angle. */
   double turn_rad;
+  /** @brief How many of the laid-out rays lie in the field of view of the
+   * sensor, which are those to which a ray of the scan goes, with a range or
+   * without one. */
+  std::size_t rays_in_view{0};
 };
 
 /**
@@ -93,6 +100,29 @@ WholeTurnScan layOutScan(const SensorScan& scan, std::size_t ray_count);
 std::vector<double> rangesAlongRays(const WholeTurnScan& whole_turn,
   const SensorScan& scan);
 
+/** @brief When the rays of a whole-turn scan were taken, counted from the
+ * instant whose pose the scan is to have. */
+struct RayTimes
+{
+  /** @brief The time of ray 0, in seconds. */
+  double first_s;
+  /** @brief The time from one ray to the next, counter-clockwise, in seconds.
+   * It is negative for a scanner that turns clockwise. */
+  double spacing_s;
+};
+
+/**
+ * @brief Returns a whole-turn scan as a sensor that stands still would take it,
+ * from a scan whose sensor moved while it turned.
+ *
+ * @param[in] ranges   The scan of the moving sensor.
+ * @param[in] velocity The motion of the sensor in one second, in its own frame.
+ * It holds during the whole scan.
+ * @param[in] times    When the rays were taken.
+ */
+std::vector<double> scanFromOnePose(std::span<const double> ranges,
+  const Pose& velocity, const RayTimes& times);
+
 /** @brief Returns the number of rays that a whole turn has at an angle between
  * two rays, to the nearest whole number. When there are more than
  * `most_rays_per_turn`, or when the angle is 0 or not a number, it returns one
@@ -104,8 +134,7 @@ std::size_t raysPerTurn(double spacing_rad);
 bool spansMoreThanATurn(const SensorScan& scan);
 
 /** @brief Returns whether the end-points of a whole-turn scan go around the
- * sensor. They do not when the scan misses about half a turn in one block. A
- * match against such a scan would start outside of it and have no result. */
+ * sensor. They do not when the scan misses about half a turn in one block. */
 bool goesAroundSensor(std::span<const double> ranges);
 
 /** @brief Returns whether the rays of a scan reach as far to the left of the

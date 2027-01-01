@@ -105,6 +105,7 @@ class TestWheelStartWithoutRoute(NodeCase):
         cls.transform_publisher = cls.harness.create_publisher(
             TFMessage, '/tf', 10)
         cls.harness.wait_for_connection()
+        cls.harness.wait_for_subscriber(cls.transform_publisher, NODE_NAME)
         cls.harness.call('start')
         cls.next_index = 0
 

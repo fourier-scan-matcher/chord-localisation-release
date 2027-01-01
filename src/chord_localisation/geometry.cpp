@@ -29,6 +29,7 @@
 #include <numbers>
 #include <ranges>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include "chord_localisation/joint_estimator.hpp"
@@ -49,10 +50,6 @@ constexpr std::array arctangent_coefficients{0.0028662257, -0.0161657367,
   0.0429096138, -0.0752896400, 0.1065626393, -0.1420889944, 0.1999355085,
   -0.3333314528, 1.0};
 
-/** @brief How far a ray may pass beyond the end of an edge and still meet it,
- * as a share of the length of the edge. */
-constexpr double edge_tolerance = 1e-12;
-
 /** @brief The range of a ray that meets no edge. */
 constexpr double no_range = std::numeric_limits<double>::infinity();
 
@@ -63,10 +60,6 @@ constexpr std::size_t rays_of_a_jump = 4;
 /** @brief The deviation of the second difference of three ranges with
  * independent noise, in deviations of one range. */
 const double second_difference_deviations = std::sqrt(6.0);
-
-/** @brief The deviation of the change between two such ranges, in the same
- * unit. */
-constexpr double change_deviations = std::numbers::sqrt2;
 
 /** @brief How far the span of an edge is widened at both ends, in rays. It
  * covers the error of the bearings for scans of up to 3e5 rays. */
@@ -112,15 +105,30 @@ std::size_t rayAfter(std::size_t ray, std::size_t ray_count)
   return ray + 1 == ray_count ? 0 : ray + 1;
 }
 
-/** @brief Lowers the ranges of the rays that meet the edge between two
- * vertices to their distance from that edge. A ray may pass beyond an end of
- * the edge by the tolerance, as a share of its length, and still meet it.
- * With a negative tolerance a ray through an end does not meet the edge. */
+/** @brief Returns the cross product of the tail of an edge and the edge. It is
+ * positive when the sensor lies on the left of the edge. */
+double tailCrossEdge(const SeenVertex& tail, const SeenVertex& head)
+{
+  return tail.x * (head.y - tail.y) - tail.y * (head.x - tail.x);
+}
+
+/**
+ * @brief Raises the inverse ranges of the rays that meet the edge between two
+ * vertices to the inverse of their distance from that edge. A ray may pass
+ * beyond an end of the edge by the tolerance, as a share of its length, and
+ * still meet it. With a negative tolerance a ray through an end does not meet
+ * the edge.
+ *
+ * @details The inverse of the distance to a line is linear in the direction of
+ * the ray, so no ray needs a division. With `d` the direction, `e` the edge and
+ * `t` its tail, a ray crosses the line at the share `(t x d) / (d x e)` of the
+ * edge, and the inverse of its range is `(d x e) / (t x e)`.
+ */
 void castEdge(const SeenVertex& tail, const SeenVertex& head,
-  const std::vector<Point>& directions, std::span<double> ranges,
+  const std::vector<Point>& directions, std::span<double> inverse_ranges,
   double tolerance = edge_tolerance)
 {
-  const std::size_t ray_count = ranges.size();
+  const std::size_t ray_count = inverse_ranges.size();
   const double turn_rays = static_cast<double>(ray_count);
   const double low = std::min(tail.bearing_rays, head.bearing_rays);
   const double high = std::max(tail.bearing_rays, head.bearing_rays);
@@ -129,27 +137,37 @@ void castEdge(const SeenVertex& tail, const SeenVertex& head,
   const double end = (wraps ? low + turn_rays : high) + span_margin_rays;
   const std::size_t first = static_cast<std::size_t>(begin) + 1;
   const std::size_t last = static_cast<std::size_t>(end);
-  if (first > last)
+  const Point along{head.x - tail.x, head.y - tail.y};
+  const double tail_cross_edge = tailCrossEdge(tail, head);
+  if (first > last || tail_cross_edge == 0.0)
   {
     return;
   }
 
-  const double edge_x = head.x - tail.x;
-  const double edge_y = head.y - tail.y;
-  const double tail_cross_edge = tail.x * edge_y - tail.y * edge_x;
-  std::size_t ray = first % ray_count;
-  for (std::size_t i = first; i <= last; ++i)
+  const double side = std::copysign(1.0, tail_cross_edge);
+  const Point edge{side * along.x, side * along.y};
+  const Point start{side * tail.x, side * tail.y};
+  const double scale = side / tail_cross_edge;
+  const auto castRays = [&](std::size_t from, std::size_t to)
   {
-    const Point& direction = directions[ray];
-    const double scale =
-      1.0 / (direction.x * edge_y - direction.y * edge_x);
-    const double range = tail_cross_edge * scale;
-    const double along =
-      (tail.x * direction.y - tail.y * direction.x) * scale;
-    const bool meets = (range > 0.0) & (along >= -tolerance) &
-      (along <= 1.0 + tolerance);
-    ranges[ray] = std::min(ranges[ray], meets ? range : no_range);
-    ray = rayAfter(ray, ray_count);
+    for (std::size_t ray = from; ray < to; ++ray)
+    {
+      const Point& direction = directions[ray];
+      const double whole = direction.x * edge.y - direction.y * edge.x;
+      const double part = start.x * direction.y - start.y * direction.x;
+      const double beyond = -tolerance * whole;
+      const double inverse = whole * scale;
+      const bool meets = (part >= beyond) & (whole - part >= beyond);
+      inverse_ranges[ray] =
+        std::max(inverse_ranges[ray], meets ? inverse : 0.0);
+    }
+  };
+  const std::size_t from = first < ray_count ? first : first - ray_count;
+  const std::size_t to = from + (last - first) + 1;
+  castRays(from, std::min(to, ray_count));
+  if (to > ray_count)
+  {
+    castRays(0, to - ray_count);
   }
 }
 
@@ -188,16 +206,18 @@ bool crossesLineFrom(const Pose& pose, const Point& tail, const Point& head)
   return (tail_above != head_above) & crosses;
 }
 
-/** @brief Returns the vertices of a polygon as the sensor sees them. */
-std::vector<SeenVertex> seenVertices(const Pose& pose, const Polygon& polygon,
-  std::size_t ray_count)
+/** @brief Returns the vertices of a polygon as the sensor sees them. The
+ * result holds until the thread asks for those of another polygon. */
+const std::vector<SeenVertex>& seenVertices(const Pose& pose,
+  const Polygon& polygon, std::size_t ray_count)
 {
   const double turn_rays = static_cast<double>(ray_count);
   const double rays_per_rad = turn_rays / turn_rad;
   const double axis_x = -std::cos(pose.heading);
   const double axis_y = -std::sin(pose.heading);
 
-  std::vector<SeenVertex> vertices(polygon.size());
+  thread_local std::vector<SeenVertex> vertices;
+  vertices.resize(polygon.size());
   std::ranges::transform(polygon, vertices.begin(),
     [&](const Point& vertex)
     {
@@ -209,6 +229,14 @@ std::vector<SeenVertex> seenVertices(const Pose& pose, const Polygon& polygon,
         x, y, turn_rays + rays_per_rad * approximateBearing(x, y)};
     });
   return vertices;
+}
+
+/** @brief Turns inverse ranges into ranges. The range of a ray that meets no
+ * edge has the inverse 0. */
+void invert(std::span<double> inverse_ranges)
+{
+  std::ranges::transform(inverse_ranges, inverse_ranges.begin(),
+    [](double inverse) { return 1.0 / inverse; });
 }
 
 /**
@@ -253,6 +281,23 @@ void hideRaysAtJumps(std::span<double> at_jump, std::span<double> ranges,
   }
 }
 
+/** @brief Returns the robust deviation of the noise of measured ranges, from
+ * their second differences around the turn. */
+double noiseDeviation(std::span<const double> measured)
+{
+  const std::size_t count = measured.size();
+  std::vector<double> second_differences(count);
+  for (std::size_t ray = 0; ray < count; ++ray)
+  {
+    second_differences[ray] = std::abs(measured[(ray + count - 1) % count] -
+      2.0 * measured[ray] + measured[(ray + 1) % count]);
+  }
+  const auto middle = second_differences.begin() +
+    static_cast<std::ptrdiff_t>(count / 2);
+  std::ranges::nth_element(second_differences, middle);
+  return median_to_deviation * *middle / second_difference_deviations;
+}
+
 /**
  * @brief Returns the jumps of the ring of a scan, each named by the vertex at
  * the end of its edge, in ascending order.
@@ -280,18 +325,8 @@ std::vector<std::size_t> jumpsOf(std::span<const double> ranges,
   {
     return measured[(ray + count - rays_before) % count];
   };
-  std::vector<double> second_differences(count);
-  for (std::size_t ray = 0; ray < count; ++ray)
-  {
-    second_differences[ray] = std::abs(rangeAt(ray, 1) -
-      2.0 * measured[ray] + measured[(ray + 1) % count]);
-  }
-  const auto middle = second_differences.begin() +
-    static_cast<std::ptrdiff_t>(count / 2);
-  std::ranges::nth_element(second_differences, middle);
-  const double deviation_m =
-    median_to_deviation * *middle / second_difference_deviations;
-  const double limit_m = jump_deviations * change_deviations * deviation_m;
+  const double limit_m =
+    jump_deviations * change_deviations * noiseDeviation(measured);
 
   for (std::size_t head = 0; head < count; ++head)
   {
@@ -334,23 +369,34 @@ const std::vector<Point>& rayDirections(std::size_t ray_count)
  * the bearing jumps by a turn.
  *
  * It keeps the nearest wall, the nearest gap and the nearest jump of a ray
- * apart. A ray with a gap before its wall stops at that gap. A ray through the
- * end that a wall and a gap share stops at the wall, whatever the rounding.
- * Seen from outside the outline, a ray can also miss every edge.
+ * apart, as inverse ranges until the last edge. A ray with a gap before its
+ * wall stops at that gap. A ray through the end that a wall and a gap share
+ * stops at the wall, unless rounding sends it to the gap. The share of such
+ * rays grows with the number of rays and with the distance of the outline from
+ * the origin. Seen from outside the outline, a ray can also miss every edge.
+ *
+ * With one-sided walls it leaves the gaps out, and keeps the nearest edge that
+ * a ray meets from behind apart. A ray with such an edge before its wall has no
+ * range. A ray through the end that a wall shares with an edge met from behind
+ * stops at the wall, unless that edge is nearly parallel to the ray. The
+ * rounding error of the range to such an edge can exceed the tolerance, and the
+ * ray then has no range.
  */
 void castScan(const Pose& pose, const Reference& reference,
   std::span<double> ranges, std::span<double> known, JumpEdges jump_edges)
 {
   const std::vector<Point>& directions = rayDirections(ranges.size());
-  const std::vector<SeenVertex> vertices =
+  const std::vector<SeenVertex>& vertices =
     seenVertices(pose, reference.outline, ranges.size());
-  const bool has_gaps = !reference.gaps.empty();
+  const bool one_sided = reference.one_sided;
+  const bool has_gaps = !one_sided && !reference.gaps.empty();
   const bool hides_jumps =
     jump_edges == JumpEdges::unseen && !reference.jumps.empty();
-  std::vector<double> at_gap(has_gaps ? ranges.size() : 0, no_range);
-  std::vector<double> at_jump(hides_jumps ? ranges.size() : 0, no_range);
+  std::vector<double> at_gap(has_gaps ? ranges.size() : 0, 0.0);
+  std::vector<double> at_jump(hides_jumps ? ranges.size() : 0, 0.0);
+  std::vector<double> at_back(one_sided ? ranges.size() : 0, 0.0);
 
-  std::ranges::fill(ranges, no_range);
+  std::ranges::fill(ranges, 0.0);
   auto gap = reference.gaps.begin();
   auto jump = reference.jumps.begin();
   visitEdges(vertices.size(), reference.ring_starts,
@@ -358,15 +404,30 @@ void castScan(const Pose& pose, const Reference& reference,
     {
       const bool is_gap = gap != reference.gaps.end() && *gap == head;
       gap += is_gap ? 1 : 0;
+      const bool is_jump =
+        hides_jumps && jump != reference.jumps.end() && *jump == head;
+      jump += is_jump ? 1 : 0;
+      if (one_sided && is_gap)
+      {
+        return;
+      }
+      if (one_sided && tailCrossEdge(vertices[tail], vertices[head]) <= 0.0)
+      {
+        castEdge(vertices[tail], vertices[head], directions, at_back);
+        return;
+      }
       castEdge(vertices[tail], vertices[head], directions,
         is_gap ? std::span(at_gap) : ranges);
-      if (hides_jumps && jump != reference.jumps.end() && *jump == head)
+      if (is_jump)
       {
-        ++jump;
         castEdge(vertices[tail], vertices[head], directions, at_jump,
           -edge_tolerance);
       }
     });
+  invert(ranges);
+  invert(at_gap);
+  invert(at_jump);
+  invert(at_back);
 
   std::ranges::transform(ranges, known.begin(),
     [](double range) { return range < no_range ? 1.0 : 0.0; });
@@ -375,6 +436,13 @@ void castScan(const Pose& pose, const Reference& reference,
     const bool is_wall = at_gap[ray] >= ranges[ray] * (1.0 - edge_tolerance);
     known[ray] = is_wall ? known[ray] : 0.0;
     ranges[ray] = std::min(ranges[ray], at_gap[ray]);
+  }
+  for (std::size_t ray = 0; ray < at_back.size(); ++ray)
+  {
+    const bool is_behind =
+      at_back[ray] < ranges[ray] * (1.0 - edge_tolerance);
+    known[ray] = is_behind ? 0.0 : known[ray];
+    ranges[ray] = is_behind ? no_range : ranges[ray];
   }
   if (hides_jumps)
   {
@@ -401,7 +469,7 @@ void castScan(const Pose& pose, std::span<const Reference> references,
   std::vector<double> farthest(ray_count, 0.0);
   for (std::size_t j = 0; j < references.size(); ++j)
   {
-    if (!isInside(pose, references[j]))
+    if (!isInsideOneOfSeveral(pose, references[j]))
     {
       continue;
     }
@@ -436,17 +504,63 @@ void castScan(const Pose& pose, std::span<const Reference> references,
 }
 
 /** @details A position lies inside when an odd number of edges crosses the
- * line from it along x. */
+ * line from it along x. On a vertex the rounding would decide that count. The
+ * place of a sensor is a vertex of its ring, so for a ring equal coordinates
+ * decide there, without a tolerance. */
 bool isInside(const Pose& pose, const Reference& reference)
 {
   const Polygon& outline = reference.outline;
   bool inside = false;
+  bool is_vertex = false;
   visitEdges(outline.size(), reference.ring_starts,
     [&](std::size_t tail, std::size_t head)
     {
       inside ^= crossesLineFrom(pose, outline[tail], outline[head]);
+      is_vertex |=
+        (outline[head].x == pose.x) & (outline[head].y == pose.y);
     });
-  return inside;
+  return inside || (reference.one_sided && is_vertex);
+}
+
+/** @details The gaps of a ring come in pairs, one before and one after a vertex
+ * at which its sensor stands. The rule leaves these vertices out. */
+bool isInsideOneOfSeveral(const Pose& pose, const Reference& reference)
+{
+  if (!reference.one_sided)
+  {
+    return isInside(pose, reference);
+  }
+  Polygon closed;
+  auto gap = reference.gaps.begin();
+  for (std::size_t vertex = 0; vertex < reference.outline.size(); ++vertex)
+  {
+    gap = std::find_if(gap, reference.gaps.end(),
+      [vertex](std::size_t head) { return head >= vertex; });
+    const bool is_sensor = std::distance(gap, reference.gaps.end()) > 1 &&
+      *gap == vertex && *std::next(gap) == vertex + 1;
+    if (is_sensor)
+    {
+      std::advance(gap, 2);
+      continue;
+    }
+    closed.push_back(reference.outline[vertex]);
+  }
+  return isInside(pose, {closed});
+}
+
+/** @details The edge of a ring of one vertex joins that vertex to itself, so it
+ * is no wall. */
+bool hasWall(const Reference& reference)
+{
+  bool has_wall = false;
+  visitEdges(reference.outline.size(), reference.ring_starts,
+    [&](std::size_t tail, std::size_t head)
+    {
+      has_wall |= tail != head &&
+        !std::ranges::binary_search(reference.gaps, head) &&
+        !std::ranges::binary_search(reference.jumps, head);
+    });
+  return has_wall;
 }
 
 bool isMissing(double range)
@@ -473,15 +587,23 @@ Polygon scanToPolygon(std::span<const double> ranges, const Pose& pose)
   return polygon;
 }
 
+/** @details The walk over the rays counts the spacings since the last measured
+ * ray. The jumps come named by the measured rays, and are named anew by the
+ * vertices, because a sensor that is a vertex shifts the end-points after it.
+ * No wall ends at that vertex, because both its edges are gaps. */
 Reference scanToReference(std::span<const double> ranges, const Pose& pose,
   const Parameters& parameters)
 {
-  Reference reference{scanToPolygon(ranges, pose)};
+  const Polygon end_points = scanToPolygon(ranges, pose);
+  const std::vector<std::size_t> jumps =
+    jumpsOf(ranges, parameters.limit_deviations);
+  Reference reference{};
   const double spacing_rad = turn_rad / static_cast<double>(ranges.size());
   const auto backwards = ranges | std::views::reverse;
   std::ptrdiff_t spacings =
     std::ranges::find_if_not(backwards, isMissing) - backwards.begin();
-  std::size_t vertex = 0;
+  auto end_point = end_points.begin();
+  auto jump = jumps.begin();
   for (const double range : ranges)
   {
     ++spacings;
@@ -489,16 +611,27 @@ Reference scanToReference(std::span<const double> ranges, const Pose& pose,
     {
       continue;
     }
-    if (spacings > 1 &&
+    const bool is_gap = spacings > 1 &&
       static_cast<double>(spacings) * spacing_rad >
-        parameters.widest_bridge_rad)
+        parameters.widest_bridge_rad;
+    if (is_gap)
     {
-      reference.gaps.push_back(vertex);
+      const std::size_t sensor = reference.outline.size();
+      reference.outline.push_back({pose.x, pose.y});
+      reference.gaps.push_back(sensor);
+      reference.gaps.push_back(sensor + 1);
     }
+    const std::ptrdiff_t measured_ray = end_point - end_points.begin();
+    if (jump != jumps.end() && std::cmp_equal(*jump, measured_ray))
+    {
+      reference.jumps.push_back(reference.outline.size());
+      ++jump;
+    }
+    reference.outline.push_back(*end_point);
+    ++end_point;
     spacings = 0;
-    ++vertex;
   }
-  reference.jumps = jumpsOf(ranges, parameters.limit_deviations);
+  reference.one_sided = true;
   return reference;
 }
 

@@ -106,6 +106,9 @@ class RobotCase(NodeCase):
             TFMessage, '/tf', 10)
         self.odometry.wait_for_connection()
         self.correction.wait_for_connection()
+        for node_name in (AMELIORATION_NODE, WHEEL_NODE):
+            self.odometry.wait_for_subscriber(self.transform_publisher,
+                                              node_name)
         self.correction.publish_sensor_placement()
         self.correction.publish_map(stamp_of(0))
         self.correction.spin(1.0)
