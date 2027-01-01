@@ -73,9 +73,12 @@ ROUNDING = 1e-6
 STEP_TOLERANCE = 0.01
 TURN_TOLERANCE = 0.01
 NARROW_RAYS = 271
-NARROW_FIRST_ANGLE = -math.pi * (NARROW_RAYS - 1) / SCAN_SIZE
+NARROW_FIELD_OF_VIEW = 2.0 * math.pi * (NARROW_RAYS - 1) / SCAN_SIZE
+NARROW_FIRST_ANGLE = -NARROW_FIELD_OF_VIEW / 2.0
 SETTLE = 1.5
 SERVICE_TIMEOUT = 20.0
+SHIPPED_START = {'keyframe_distance': 0.50, 'keyframe_angle': 0.0873,
+                 'start_from_previous_motion': True}
 
 FIRST_STAMP = (1700000000, 0)
 SECOND_STAMP = (1700000000, 100000000)
@@ -108,7 +111,7 @@ def shipped_parameters(file_name):
 
 def stamp_of(index):
     """Return the stamp of the scan with this index, SCAN_PERIOD apart."""
-    nanoseconds = index * round(SCAN_PERIOD * 1e9)
+    nanoseconds = round(index * SCAN_PERIOD * 1e9)
     return (FIRST_STAMP[0] + nanoseconds // 1000000000,
             nanoseconds % 1000000000)
 
@@ -234,9 +237,9 @@ def scan_message(stamp, ranges, size=SCAN_SIZE, first_angle=-math.pi,
 
 def scans_with_unusable_angles(stamp):
     """
-    Return scans whose rays cannot be laid out over a turn, each with a name.
+    Return scans whose rays have no usable angles or times, each with a name.
 
-    Each name is the field of the scan at fault. The angles are what a driver
+    Each name is the field of the scan at fault. The values are what a driver
     that fills the wrong field, or none, may send.
     """
     angles = (('angle_increment', 0.0, 1e-12, SCAN_SIZE),
@@ -252,6 +255,10 @@ def scans_with_unusable_angles(stamp):
         scan.angle_min = first_angle
         scan.angle_increment = increment
         scans.append((name, scan))
+    for time_increment in (float('inf'), float('nan')):
+        scan = scan_message(stamp, [2.0] * SCAN_SIZE)
+        scan.time_increment = time_increment
+        scans.append(('time_increment', scan))
     return scans
 
 
@@ -264,6 +271,29 @@ def build_scan(stamp, pose, size=SCAN_SIZE, pillar=None):
     ranges = noisy(room_scan(*pose, size=size, pillar=pillar),
                    seed=str((stamp, pose)))
     return scan_message(stamp, ranges, size)
+
+
+def narrow_room_scan(pose, field_of_view, pillar=None):
+    """
+    Return the ranges that a laser with a field of view sees in the room.
+
+    The field of view is centred on the heading, and a ray lies at each of its
+    two ends.
+    """
+    rays = round(field_of_view * SCAN_SIZE / (2.0 * math.pi)) + 1
+    return room_scan(*pose, pillar=pillar,
+                     first_angle=-field_of_view / 2.0)[:rays]
+
+
+def build_narrow_scan(stamp, pose, field_of_view, pillar=None):
+    """
+    Return a noisy LaserScan of a laser with a field of view in the room.
+
+    The noise differs from scan to scan, and it is the same in every run.
+    """
+    ranges = noisy(narrow_room_scan(pose, field_of_view, pillar),
+                   seed=str((stamp, pose)))
+    return scan_message(stamp, ranges, first_angle=-field_of_view / 2.0)
 
 
 def upside_down(ranges, first_angle=-math.pi):
@@ -375,14 +405,33 @@ class NodeHarness(Node):
                     for subscription in self.subscriptions), timeout), \
             'the node and its driver never found each other'
 
+    def wait_for_subscriber(self, publisher, node_name, timeout=20.0):
+        """
+        Block until a node receives what a publisher sends.
+
+        Other nodes may read the same topic, so a peer of the publisher can be
+        one of them. The node has to be among the subscribers of the topic, and
+        the publisher has to have found all of them.
+        """
+        def is_heard():
+            names = [subscriber.node_name for subscriber in
+                     self.get_subscriptions_info_by_topic(
+                         publisher.topic_name)]
+            return (node_name in names
+                    and publisher.get_subscription_count() >= len(names))
+
+        assert self.spin_until(is_heard, timeout), \
+            '%s never subscribed to %s' % (node_name, publisher.topic_name)
+
 
 class Harness(NodeHarness):
     """Drives a node in odometry mode and collects everything it publishes."""
 
-    def __init__(self, node_name=NODE_NAME):
+    def __init__(self, node_name=NODE_NAME, scan_topic='/base_scan'):
         super().__init__(node_name, ('start', 'stop',
                                      'clear_estimated_trajectory',
                                      'set_initial_pose'))
+        self.node_name = node_name
 
         self.odometry = []
         self.poses = []
@@ -400,7 +449,7 @@ class Harness(NodeHarness):
                                  self.paths.append, qos)
         self.create_subscription(TFMessage, '/tf', self.transforms.append, qos)
 
-        self.scan_publisher = self.create_publisher(LaserScan, '/base_scan', 1)
+        self.scan_publisher = self.create_publisher(LaserScan, scan_topic, 1)
         self.initial_pose_publisher = self.create_publisher(
             PoseWithCovarianceStamped, '/%s/initial_pose' % node_name, 1)
 
@@ -432,6 +481,7 @@ class Harness(NodeHarness):
 
     def wait_for_connection(self):
         """Block until scans reach the node and its answers come back."""
+        self.wait_for_subscriber(self.scan_publisher, self.node_name)
         self.wait_for_peers([self.scan_publisher])
 
 
@@ -454,3 +504,9 @@ class NodeCase(unittest.TestCase):
                                    delta=position_tolerance, msg=message)
         self.assertAlmostEqual(wrap(found[2] - expected[2]), 0.0,
                                delta=heading_tolerance, msg=message)
+
+    def assert_silent(self, proc_output, text, process):
+        """Require that a node does not write a text within a second."""
+        with self.assertRaises(AssertionError):
+            proc_output.assertWaitFor(text, process=process, timeout=1,
+                                      stream='stderr')

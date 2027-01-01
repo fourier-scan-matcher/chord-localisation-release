@@ -23,6 +23,7 @@
 #include <cstddef>
 #include <limits>
 #include <numbers>
+#include <numeric>
 #include <random>
 #include <vector>
 
@@ -68,6 +69,13 @@ constexpr double far_wall_m = 5.0;
 constexpr std::size_t stepped_ray_count = 360;
 constexpr std::size_t first_near_ray = 100;
 constexpr std::size_t near_ray_count = 60;
+
+/** @brief The rays of a scan with a blind sector and of the casts against its
+ * ring. */
+constexpr std::size_t narrow_ray_count = 360;
+/** @brief How far to each side of the heading a ray counts as a forward one,
+ * in radians. */
+constexpr double forward_cone_rad = pi / 3.0;
 
 /** @brief The corners of a pillar in the irregular room, in metres. */
 const Polygon pillar_corners{{2.0, 1.5}, {2.5, 1.5}, {2.5, 2.2}};
@@ -241,6 +249,88 @@ TEST(CastScan, GivesInfinityWhereNoWallIsMet)
   EXPECT_EQ(ranges[ray_plus_y], infinity);
 }
 
+/** @brief An edge that lies on one line with the sensor stops no ray, so no
+ * ray has a range when the reference has no other edge. */
+TEST(CastScan, MeetsNoEdgeOnOneLineWithSensor)
+{
+  const Pose sensor{0.0, 0.0, 0.0};
+  const Reference edge_ahead{{{1.0, 0.0}, {2.0, 0.0}}};
+  std::vector<double> ranges(axis_ray_count);
+  std::vector<double> known(axis_ray_count);
+
+  castScan(sensor, edge_ahead, ranges, known);
+
+  EXPECT_EQ(ranges, std::vector<double>(axis_ray_count, infinity));
+  EXPECT_EQ(known, std::vector<double>(axis_ray_count, 0.0));
+}
+
+/** @brief A wall that is drawn as many short edges gives the ranges of the
+ * whole wall, to the rounding of the coordinates of its ends. The distances to
+ * the walls come from the sides of the rectangle. */
+TEST(CastScan, KeepsDigitsAgainstShortEdges)
+{
+  const double width_m = 4.0;
+  const double height_m = 3.0;
+  const std::size_t edges_per_wall = 4000;
+  const std::size_t ray_count = 3600;
+  const double coordinate_rounding_m = 1e-13;
+  const Pose pose{1.3, 1.1, 0.4};
+  const Polygon corners = rectangle(width_m, height_m);
+  Polygon room;
+  for (std::size_t i = 0; i < corners.size(); ++i)
+  {
+    const Point& from = corners[i];
+    const Point& to = corners[(i + 1) % corners.size()];
+    for (std::size_t edge = 0; edge < edges_per_wall; ++edge)
+    {
+      const double share =
+        static_cast<double>(edge) / static_cast<double>(edges_per_wall);
+      room.push_back({from.x + share * (to.x - from.x),
+        from.y + share * (to.y - from.y)});
+    }
+  }
+
+  const std::vector<double> ranges = scanAt(pose, room, ray_count);
+
+  for (std::size_t ray = 0; ray < ray_count; ++ray)
+  {
+    EXPECT_NEAR(ranges[ray], rectangleRange(pose,
+      rayBearing(ray, ray_count, pose.heading), width_m, height_m),
+      coordinate_rounding_m) << "ray " << ray;
+  }
+}
+
+/** @brief A wall on which the sensor stands stops no ray that crosses it. The
+ * distances to the other walls come from the sides of the rectangle. */
+TEST(CastScan, MeetsOtherWallsFromPlaceOnWall)
+{
+  const double width_m = 4.0;
+  const double height_m = 3.0;
+  const Pose on_lower_wall{width_m / 2.0, 0.0, 0.0};
+
+  const std::vector<double> ranges =
+    scanAt(on_lower_wall, rectangle(width_m, height_m), axis_ray_count);
+
+  EXPECT_NEAR(ranges[ray_minus_x], width_m / 2.0, rounding_m);
+  EXPECT_EQ(ranges[ray_minus_y], infinity);
+  EXPECT_NEAR(ranges[ray_plus_x], width_m / 2.0, rounding_m);
+  EXPECT_NEAR(ranges[ray_plus_y], height_m, rounding_m);
+}
+
+/**
+ * @brief A ray along the face of the partition stops at the end of the
+ * partition, at the distance that the coordinates of the end give.
+ */
+TEST(CastScan, StopsAtEndOfWallOnOneLineWithSensor)
+{
+  const Pose below_face{partition_left_m, 0.5, 0.0};
+
+  const std::vector<double> ranges =
+    scanAt(below_face, dividedRoom(), axis_ray_count);
+
+  EXPECT_NEAR(ranges[ray_plus_y], partition_end_m - below_face.y, rounding_m);
+}
+
 /**
  * @brief The end-point of a ray lies at its range along its bearing, which
  * the test computes with the sine and the cosine.
@@ -289,27 +379,28 @@ TEST(ScanToPolygon, IsInverseOfCastScan)
 
 /**
  * @brief A missing ray has no end-point in the ring, and the others keep their
- * order. An edge across one missing ray is a wall and an edge across two is a
- * gap, when the widest bridge lies between the two.
+ * order. An edge across one missing ray is a wall. Across two missing rays the
+ * ring has the sensor as a vertex with a gap on each side, when the widest
+ * bridge lies between the two runs.
  */
 TEST(ScanToReference, LeavesGapWhereManyRaysAreMissing)
 {
   const Pose pose{1.5, -0.5, 0.8};
-  const std::vector<double> complete{1.0, 2.0, 3.0, 4.0, 5.0, 6.0};
-  const std::vector<double> ranges{
-    1.0, 0.0, 3.0, infinity, std::numeric_limits<double>::quiet_NaN(), 6.0};
-  const std::vector<std::size_t> present{0, 2, 5};
-  const std::vector<std::size_t> gaps{2};
+  const std::vector<double> complete{1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0};
+  const std::vector<double> ranges{1.0, 0.0, 3.0, infinity,
+    std::numeric_limits<double>::quiet_NaN(), 6.0, 7.0};
+  const std::vector<std::size_t> gaps{2, 3};
   const double bridge_rad = 2.5 * raySpacing(ranges.size());
 
   const Reference reference = ringOf(ranges, pose, bridge_rad);
 
   const Polygon all = scanToPolygon(complete, pose);
-  ASSERT_EQ(reference.outline.size(), present.size());
-  for (std::size_t i = 0; i < present.size(); ++i)
+  const Polygon expected{all[0], all[2], {pose.x, pose.y}, all[5], all[6]};
+  ASSERT_EQ(reference.outline.size(), expected.size());
+  for (std::size_t i = 0; i < expected.size(); ++i)
   {
-    EXPECT_EQ(reference.outline[i].x, all[present[i]].x);
-    EXPECT_EQ(reference.outline[i].y, all[present[i]].y);
+    EXPECT_EQ(reference.outline[i].x, expected[i].x) << "vertex " << i;
+    EXPECT_EQ(reference.outline[i].y, expected[i].y) << "vertex " << i;
   }
   EXPECT_EQ(reference.gaps, gaps);
 }
@@ -350,6 +441,61 @@ TEST(ScanToReference, LeavesEvenSlopeWithoutJump)
   EXPECT_TRUE(ringAtOrigin(ranges).jumps.empty());
 }
 
+/** @brief Adds noise to every measured range of a scan. */
+void addNoise(std::vector<double>& scan, double noise_m,
+  std::mt19937_64& engine)
+{
+  std::normal_distribution<double> noise(0.0, noise_m);
+  for (double& range : scan)
+  {
+    range += isMissing(range) ? 0.0 : noise(engine);
+  }
+}
+
+/**
+ * @brief A noisy scan has a vertex on every measured ray, the sensor with a gap
+ * on each side in its long run of missing rays, and a jump at each end of its
+ * nearer wall. The places where the test puts them give the numbers of the
+ * vertices.
+ */
+TEST(ScanToReference, KeepsGapsAndJumpsOfNoisyScan)
+{
+  const double noise_m = 0.1;
+  const std::size_t single_missing_ray = 30;
+  const std::size_t first_missing_ray = 200;
+  const std::size_t missing_count = 20;
+  std::vector<double> scan = steppedScan(first_near_ray, near_ray_count);
+  scan[single_missing_ray] = infinity;
+  std::fill_n(scan.begin() + first_missing_ray, missing_count, infinity);
+  std::mt19937_64 engine(1);
+  addNoise(scan, noise_m, engine);
+
+  const Reference ring = ringAtOrigin(scan);
+
+  const std::vector<std::size_t> jumps{
+    first_near_ray - 1, first_near_ray + near_ray_count - 1};
+  const std::size_t sensor = first_missing_ray - 1;
+  const std::vector<std::size_t> gaps{sensor, sensor + 1};
+  EXPECT_EQ(ring.jumps, jumps);
+  EXPECT_EQ(ring.gaps, gaps);
+  ASSERT_EQ(ring.outline.size(), stepped_ray_count - missing_count);
+  EXPECT_EQ(ring.outline[sensor].x, 0.0);
+  EXPECT_EQ(ring.outline[sensor].y, 0.0);
+  std::size_t vertex = 0;
+  for (std::size_t ray = 0; ray < stepped_ray_count; ++ray)
+  {
+    if (isMissing(scan[ray]))
+    {
+      continue;
+    }
+    vertex += vertex == sensor ? 1 : 0;
+    const Point& point = ring.outline[vertex++];
+    EXPECT_NEAR(wrapAngle(std::atan2(point.y, point.x) -
+      rayBearing(ray, stepped_ray_count, 0.0)), 0.0, rounding_m)
+      << "ray " << ray;
+  }
+}
+
 /** @brief A complete scan leaves no gap, however few rays it has. */
 TEST(ScanToReference, LeavesNoGapInCompleteScan)
 {
@@ -359,16 +505,118 @@ TEST(ScanToReference, LeavesNoGapInCompleteScan)
   EXPECT_TRUE(ringOf(ranges, {1.5, -0.5, 0.8}, bridge_rad).gaps.empty());
 }
 
-/** @brief Missing rays at the end and at the start of a scan leave one gap,
- * at the edge that closes the ring. */
+/** @brief Missing rays at the end and at the start of a scan leave one run,
+ * so the ring begins with the sensor between its two gaps. */
 TEST(ScanToReference, LeavesGapAcrossRayZero)
 {
   const Pose pose{1.5, -0.5, 0.8};
-  const std::vector<double> ranges{0.0, 2.0, 3.0, 4.0, 5.0, 0.0};
-  const std::vector<std::size_t> closing_edge{0};
+  const std::vector<double> ranges{0.0, 2.0, 3.0, 4.0, 5.0, 6.0, 0.0};
+  const std::vector<std::size_t> gaps{0, 1};
   const double bridge_rad = 2.5 * raySpacing(ranges.size());
 
-  EXPECT_EQ(ringOf(ranges, pose, bridge_rad).gaps, closing_edge);
+  EXPECT_EQ(ringOf(ranges, pose, bridge_rad).gaps, gaps);
+}
+
+/** @brief The ring of a scan with a blind sector encloses what the scan saw. A
+ * pose a little ahead of the sensor lies inside, and one a little behind it
+ * does not, also when the blind sector is narrower than half a turn. */
+TEST(ScanToReference, EnclosesWhatNarrowScanSaw)
+{
+  const double step_m = 0.3;
+  const Pose sensor{2.6, 1.9, 0.4};
+  for (const double field_of_view_rad :
+    {11.0 * pi / 6.0, 1.5 * pi, pi, 2.0 * pi / 3.0})
+  {
+    SCOPED_TRACE(field_of_view_rad);
+
+    const Reference ring = scanToReference(scanWithFieldOfView(sensor,
+      irregularRoom(), narrow_ray_count, field_of_view_rad), sensor,
+      Parameters{});
+
+    EXPECT_TRUE(isInside(movedBack(sensor, -step_m), ring));
+    EXPECT_FALSE(isInside(movedBack(sensor, step_m), ring));
+  }
+}
+
+/** @brief The place where a scan with a gap was taken lies inside its ring at
+ * every heading. A small step into the blind sector leads outside, and one the
+ * other way stays inside. */
+TEST(ScanToReference, HoldsPlaceOfSensorInside)
+{
+  const std::size_t heading_count = 72;
+  const double small_step_m = 1e-6;
+  for (const double field_of_view_rad : {11.0 * pi / 6.0, 1.5 * pi, pi})
+  {
+    for (std::size_t i = 0; i < heading_count; ++i)
+    {
+      const Pose sensor{2.6, 1.9, rayBearing(i, heading_count, 0.0)};
+      SCOPED_TRACE(field_of_view_rad);
+      SCOPED_TRACE(sensor.heading);
+
+      const Reference ring = scanToReference(scanWithFieldOfView(sensor,
+        irregularRoom(), narrow_ray_count, field_of_view_rad), sensor,
+        Parameters{});
+
+      EXPECT_TRUE(isInside(sensor, ring));
+      EXPECT_TRUE(isInside(movedBack(sensor, -small_step_m), ring));
+      EXPECT_FALSE(isInside(movedBack(sensor, small_step_m), ring));
+    }
+  }
+}
+
+/** @brief The corner of a map is no place that a scan was taken from, so the
+ * crossings decide there as everywhere else on a wall. At the lowest left
+ * corner of a rectangle no edge crosses the line along x. */
+TEST(IsInside, LeavesTheCornerOfAMapToTheCrossings)
+{
+  EXPECT_FALSE(isInside({0.0, 0.0, 0.0}, {rectangle(4.0, 3.0)}));
+}
+
+/** @brief The ring of a scan of 270 degrees has the sensor and the end-points
+ * of the scan and no other vertex. Its two gaps lie beside the sensor. */
+TEST(ScanToReference, HoldsSensorAndEndPointsOfWideScan)
+{
+  const Pose sensor{2.6, 1.9, 0.4};
+  const std::vector<double> scan = scanWithFieldOfView(sensor,
+    irregularRoom(), narrow_ray_count, 1.5 * pi);
+
+  const Reference ring = scanToReference(scan, sensor, Parameters{});
+
+  Polygon expected = scanToPolygon(scan, sensor);
+  expected.insert(expected.begin(), {sensor.x, sensor.y});
+  ASSERT_EQ(ring.outline.size(), expected.size());
+  for (std::size_t i = 0; i < expected.size(); ++i)
+  {
+    EXPECT_EQ(ring.outline[i].x, expected[i].x) << "vertex " << i;
+    EXPECT_EQ(ring.outline[i].y, expected[i].y) << "vertex " << i;
+  }
+  EXPECT_EQ(ring.gaps, (std::vector<std::size_t>{0, 1}));
+}
+
+/** @brief The jumps of a scan of a third of a turn lie at the end-points at
+ * which its range steps to a nearer wall and back. */
+TEST(ScanToReference, NamesJumpsOfNarrowScanByTheirEndPoints)
+{
+  const std::size_t first_near = 150;
+  const std::size_t near_count = 30;
+  const std::size_t first_seen = stepped_ray_count / 3;
+  const std::size_t seen_count = stepped_ray_count / 3;
+  const Pose sensor{0.0, 0.0, 0.0};
+  const std::vector<double> complete = steppedScan(first_near, near_count);
+  std::vector<double> scan(stepped_ray_count, infinity);
+  std::copy_n(complete.begin() + first_seen, seen_count,
+    scan.begin() + first_seen);
+
+  const Reference ring = ringAtOrigin(scan);
+
+  const Polygon end_points = scanToPolygon(complete, sensor);
+  const std::vector<std::size_t> steps{first_near, first_near + near_count};
+  ASSERT_EQ(ring.jumps.size(), steps.size());
+  for (std::size_t i = 0; i < steps.size(); ++i)
+  {
+    EXPECT_EQ(ring.outline[ring.jumps[i]].x, end_points[steps[i]].x);
+    EXPECT_EQ(ring.outline[ring.jumps[i]].y, end_points[steps[i]].y);
+  }
 }
 
 /**
@@ -587,6 +835,222 @@ TEST(CastScan, SaysThatRayWithoutWallIsNotKnown)
   EXPECT_EQ(known, bearings_known);
 }
 
+/**
+ * @brief Returns whether a point lies within one ray of a corner of a room, as
+ * the sensor of a scan sees the two. The ring of that scan may cut the corner
+ * there. Everywhere else in a convex room it lies on the walls.
+ */
+bool isBesideCorner(const Point& point, const Pose& sensor,
+  const Polygon& room)
+{
+  const auto bearingOf = [&sensor](const Point& seen)
+  {
+    return std::atan2(seen.y - sensor.y, seen.x - sensor.x);
+  };
+  return std::ranges::any_of(room, [&](const Point& corner)
+  {
+    return std::abs(std::remainder(bearingOf(point) - bearingOf(corner),
+      2.0 * pi)) <= raySpacing(narrow_ray_count);
+  });
+}
+
+/** @brief What a cast gives, which is a range and whether it counts for every
+ * ray. */
+struct Cast
+{
+  std::vector<double> ranges;
+  std::vector<double> known;
+};
+
+/** @brief Returns the cast from a pose against the ring of an earlier scan with
+ * a field of view. */
+Cast castAgainstNarrowScan(const Pose& pose, const Pose& earlier,
+  const Polygon& room, double field_of_view_rad, JumpEdges jump_edges)
+{
+  const Reference ring = scanToReference(scanWithFieldOfView(earlier, room,
+    narrow_ray_count, field_of_view_rad), earlier, Parameters{});
+  Cast cast{std::vector<double>(narrow_ray_count),
+    std::vector<double>(narrow_ray_count)};
+  castScan(pose, ring, cast.ranges, cast.known, jump_edges);
+  return cast;
+}
+
+/** @brief Expects every forward ray to count, and to have the range that it has
+ * in the room itself unless the ring may cut a corner there. */
+void expectForwardRaysOfRoom(const Cast& cast, const Pose& pose,
+  const Pose& earlier, const Polygon& room)
+{
+  const std::vector<double> of_room = scanAt(pose, room, narrow_ray_count);
+  const Polygon hits = scanToPolygon(of_room, pose);
+  std::size_t rays_compared = 0;
+  for (std::size_t i = 0; i < narrow_ray_count; ++i)
+  {
+    if (std::abs(rayBearing(i, narrow_ray_count, 0.0)) > forward_cone_rad)
+    {
+      continue;
+    }
+    EXPECT_EQ(cast.known[i], 1.0) << "ray " << i;
+    if (!isBesideCorner(hits[i], earlier, room))
+    {
+      EXPECT_NEAR(cast.ranges[i], of_room[i], rounding_m) << "ray " << i;
+      ++rays_compared;
+    }
+  }
+  EXPECT_GT(rays_compared, 0U);
+}
+
+/**
+ * @brief From behind the place of an earlier scan of half a turn, the forward
+ * rays meet the walls that this scan saw, at the ranges that the room gives.
+ * No ray that points backwards counts, because the scan saw nothing there. The
+ * jumps count as walls, because the ring may have one beside a corner.
+ */
+TEST(CastScanAgainstNarrowScan, MeetsSeenWallsFromBehindItsSensor)
+{
+  const double step_back_m = 0.3;
+  const Polygon room = irregularRoom();
+  const Pose earlier{2.6, 1.9, 0.4};
+  const Pose pose = movedBack(earlier, step_back_m);
+  ASSERT_TRUE(isInside(pose, {room}));
+
+  const Cast cast = castAgainstNarrowScan(pose, earlier, room, pi,
+    JumpEdges::walls);
+
+  expectForwardRaysOfRoom(cast, pose, earlier, room);
+  for (std::size_t i = 0; i < narrow_ray_count; ++i)
+  {
+    if (std::abs(rayBearing(i, narrow_ray_count, 0.0)) >
+      pi / 2.0 + bearing_rounding_rad)
+    {
+      EXPECT_EQ(cast.known[i], 0.0) << "ray " << i;
+    }
+  }
+}
+
+/**
+ * @brief From the place of an earlier scan of half a turn, exactly the rays
+ * that this scan measured count, and they have its ranges.
+ */
+TEST(CastScanAgainstNarrowScan, GivesHalfTurnScanAtItsOwnPlace)
+{
+  for (const double heading : {0.0, 0.3, 0.7, 1.1, 1.9, 2.6})
+  {
+    SCOPED_TRACE(heading);
+    const Pose pose{2.6, 1.9, heading};
+    const std::vector<double> scan =
+      scanWithFieldOfView(pose, irregularRoom(), narrow_ray_count, pi);
+
+    const Cast cast =
+      castAgainstNarrowScan(pose, pose, irregularRoom(), pi,
+        JumpEdges::unseen);
+
+    for (std::size_t i = 0; i < narrow_ray_count; ++i)
+    {
+      EXPECT_EQ(cast.known[i], isMissing(scan[i]) ? 0.0 : 1.0) << "ray " << i;
+      if (!isMissing(scan[i]))
+      {
+        EXPECT_NEAR(cast.ranges[i], scan[i], rounding_m) << "ray " << i;
+      }
+    }
+  }
+}
+
+/**
+ * @brief The forward rays meet the walls of an earlier scan of 270 degrees also
+ * from behind the straight line across its blind sector. The ranges are those
+ * that the room gives. The jumps count as walls, as in the test from behind.
+ */
+TEST(CastScanAgainstNarrowScan, MeetsSeenWallsFromBeyondItsBlindSector)
+{
+  const double field_of_view_rad = 1.5 * pi;
+  const double beyond_line_m = 0.3;
+  const Polygon room = rectangle(6.0, 2.0);
+  const Pose earlier{2.5, 1.0, 0.0};
+  const double line_m = lineBehindSensor(scanWithFieldOfView(earlier, room,
+    narrow_ray_count, field_of_view_rad), field_of_view_rad);
+  const Pose pose = movedBack(earlier, line_m + beyond_line_m);
+  ASSERT_GT(line_m, 0.0);
+  ASSERT_TRUE(isInside(pose, {room}));
+
+  expectForwardRaysOfRoom(
+    castAgainstNarrowScan(pose, earlier, room, field_of_view_rad,
+      JumpEdges::walls), pose, earlier, room);
+}
+
+/**
+ * @brief The cast against the ring of a narrow scan is the same as against its
+ * end-points closed by one straight gap, from in front of the sensor, from its
+ * place and from behind it.
+ */
+TEST(CastScanAgainstNarrowScan, IsThatOfItsEndPointsClosedByOneGap)
+{
+  const Pose sensor{2.6, 1.9, 0.4};
+  for (const double field_of_view_rad :
+    {11.0 * pi / 6.0, 1.5 * pi, pi, 2.0 * pi / 3.0})
+  {
+    const std::vector<double> scan = scanWithFieldOfView(sensor,
+      irregularRoom(), narrow_ray_count, field_of_view_rad);
+    Reference closed_by_one_gap{scanToPolygon(scan, sensor)};
+    closed_by_one_gap.gaps = {0};
+    closed_by_one_gap.one_sided = true;
+    std::vector<double> ranges(narrow_ray_count);
+    std::vector<double> known(narrow_ray_count);
+    for (const double step_back_m : {-0.3, 0.0, 0.3})
+    {
+      SCOPED_TRACE(step_back_m);
+      const Pose pose = movedBack(sensor, step_back_m);
+
+      const Cast cast = castAgainstNarrowScan(pose, sensor, irregularRoom(),
+        field_of_view_rad, JumpEdges::walls);
+
+      castScan(pose, closed_by_one_gap, ranges, known, JumpEdges::walls);
+      EXPECT_EQ(cast.ranges, ranges);
+      EXPECT_EQ(cast.known, known);
+    }
+  }
+}
+
+/** @brief From outside a room no ray counts against the ring of a whole scan
+ * taken inside it, because every ray meets its first wall from behind. */
+TEST(CastScan, CountsNoWallOfRingMetFromBehind)
+{
+  const double beyond_wall_m = 0.3;
+  const Pose earlier{2.6, 1.9, 0.4};
+  const Pose outside{earlier.x, -beyond_wall_m, pi / 2.0};
+  const Reference ring = scanToReference(
+    scanAt(earlier, irregularRoom(), narrow_ray_count), earlier, Parameters{});
+  ASSERT_FALSE(isInside(outside, {irregularRoom()}));
+  std::vector<double> ranges(narrow_ray_count);
+  std::vector<double> known(narrow_ray_count);
+
+  castScan(outside, ring, ranges, known);
+
+  EXPECT_EQ(std::ranges::count(known, 1.0), 0);
+}
+
+/** @brief A jump of a ring stays unseen when an edge before it is a gap and a
+ * jump at once. No ray counts at either edge, and every other ray does. */
+TEST(CastScan, HidesJumpAfterEdgeThatIsGapAndJump)
+{
+  const std::size_t gap_and_jump = 1;
+  const std::size_t jump = 3;
+  const Pose pose{2.6, 1.9, 0.4};
+  Reference ring{irregularRoom()};
+  ring.gaps = {gap_and_jump};
+  ring.jumps = {gap_and_jump, jump};
+  ring.one_sided = true;
+  Reference both_edges_open{irregularRoom()};
+  both_edges_open.gaps = {gap_and_jump, jump};
+  std::vector<double> ranges(narrow_ray_count);
+  std::vector<double> known(narrow_ray_count);
+  std::vector<double> expected(narrow_ray_count);
+
+  castScan(pose, both_edges_open, ranges, expected);
+  castScan(pose, ring, ranges, known);
+
+  EXPECT_EQ(known, expected);
+}
+
 /** @brief Returns the irregular room with a triangular pillar in it, whose
  * edge from its last to its first corner is a gap. */
 Reference roomWithPillar()
@@ -669,6 +1133,53 @@ INSTANTIATE_TEST_SUITE_P(Positions, IsInside, ::testing::Values(
   PositionCase{{divided_width_m + 1.0, 2.0, 0.0}, false},
   PositionCase{{1.0, -1.0, 0.0}, false},
   PositionCase{{1.0, divided_height_m + 1.0, 0.0}, false}));
+
+/** @brief The ring of a whole scan has a wall. That of a scan with one measured
+ * ray, or with none, has no wall, because a wall joins two end-points. */
+TEST(HasWall, NeedsTwoEndPoints)
+{
+  const std::vector<double> none(stepped_ray_count, infinity);
+  std::vector<double> single = none;
+  single.front() = far_wall_m;
+
+  EXPECT_TRUE(hasWall(ringAtOrigin(steppedScan(first_near_ray,
+    near_ray_count))));
+  EXPECT_FALSE(hasWall(ringAtOrigin(single)));
+  EXPECT_FALSE(hasWall(ringAtOrigin(none)));
+}
+
+/** @brief Two measured rays make a wall when they are neighbours, and none
+ * when a wide run of missing rays lies on both sides between them. */
+TEST(HasWall, NeedsNeighbouringRays)
+{
+  std::vector<double> neighbours(stepped_ray_count, infinity);
+  neighbours[0] = far_wall_m;
+  std::vector<double> apart = neighbours;
+  neighbours[1] = far_wall_m;
+  apart[stepped_ray_count / 2] = far_wall_m;
+
+  EXPECT_TRUE(hasWall(ringAtOrigin(neighbours)));
+  EXPECT_FALSE(hasWall(ringAtOrigin(apart)));
+}
+
+/** @brief An edge that is a gap, a jump or both is no wall, in every ring of
+ * the reference. One other edge in any ring is enough. */
+TEST(HasWall, CountsNoGapAndNoJump)
+{
+  Reference reference{pillar_corners};
+  reference.gaps = {0, 1};
+  reference.jumps = {1, 2};
+  EXPECT_FALSE(hasWall(reference));
+
+  reference.jumps = {1};
+  EXPECT_TRUE(hasWall(reference));
+
+  Reference two_rings = roomWithPillar();
+  const std::size_t pillar = two_rings.ring_starts.front();
+  two_rings.jumps.resize(pillar);
+  std::iota(two_rings.jumps.begin(), two_rings.jumps.end(), 0);
+  EXPECT_TRUE(hasWall(two_rings));
+}
 
 class WrapAngle : public ::testing::TestWithParam<double>
 {
