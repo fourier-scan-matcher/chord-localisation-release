@@ -27,21 +27,27 @@ from one scan to the next and slows down again. The estimate of a match stays
 within 0.2 m of its start along x and y, so a node that starts each match at
 the keyframe, or at the last pose, cannot follow this drive.
 
-The other nodes each have one setting that the shipped file leaves off. Every
-node reads the same scan topic, and only a started node matches, so each case
-starts its own node and stops it again.
+Three nodes follow a laser that sees part of a turn, with the keyframes and
+the start of a match of the shipped file. Each of the other nodes runs with one
+setting that the shipped file leaves off, or with the defaults. Every node
+reads the same scan topic, and only a started node matches, so each case starts
+its own node and stops it again.
 """
 
 import math
 import unittest
 
 from chord_localisation_test_support import (
+    build_narrow_scan,
     build_scan,
     compose,
     CUT_AT_THE_BOUND,
     Harness,
     interface_node,
     LEAST_RAYS,
+    NARROW_FIELD_OF_VIEW,
+    NARROW_FIRST_ANGLE,
+    narrow_room_scan,
     NODE_NAME,
     NodeCase,
     noisy,
@@ -55,7 +61,9 @@ from chord_localisation_test_support import (
     SCAN_PERIOD,
     SCAN_SIZE,
     SENSOR_FRAME,
+    SETTLE,
     shipped_parameters,
+    SHIPPED_START,
     stamp_of,
     STEP_TOLERANCE,
     TURN_TOLERANCE,
@@ -73,17 +81,37 @@ from tf2_msgs.msg import TFMessage
 
 LIMITED_NODE = 'chord_localisation_limited'
 NARROW_NODE = 'chord_localisation_narrow'
+NO_WALL_NODE = 'chord_localisation_no_wall'
+LOW_SHARE_NODE = 'chord_localisation_low_share'
+LOW_REPLACEMENT_NODE = 'chord_localisation_low_replacement'
+HALF_TURN_NODE = 'chord_localisation_half_turn'
+THIRD_OF_A_TURN_NODE = 'chord_localisation_third_of_a_turn'
+BACKING_NODE = 'chord_localisation_backing'
+OVERLAP_NODE = 'chord_localisation_overlap'
 PAUSED_NODE = 'chord_localisation_paused'
+NARROW_PAUSED_NODE = 'chord_localisation_narrow_paused'
 BEST_EFFORT_NODE = 'chord_localisation_best_effort'
 BOUNDED_NODE = 'chord_localisation_bounded'
 FIXED_NODE = 'chord_localisation_fixed'
 WHEEL_NODE = 'chord_localisation_wheel'
 JUMPING_WHEEL_NODE = 'chord_localisation_jumping_wheel'
+NARROW_JUMPING_WHEEL_NODE = 'chord_localisation_narrow_jumping_wheel'
+NARROW_WHEEL_NODE = 'chord_localisation_narrow_wheel'
+BEHIND_WALL_NODE = 'chord_localisation_behind_wall'
 UPSIDE_DOWN_WHEEL_NODE = 'chord_localisation_upside_down_wheel'
 
 ODOM_FRAME = 'odom'
 JUMPING_FRAME = 'jumping_laser_link'
-WHEEL_JUMP = 20.0
+NARROW_JUMPING_FRAME = 'narrow_jumping_laser_link'
+NARROW_FRAME = 'narrow_laser_link'
+BEHIND_WALL_FRAME = 'behind_wall_laser_link'
+WHEEL_JUMP = (20.0, 0.0)
+BACKWARD_WHEEL_JUMP = (-5.0, 0.0)
+SHORT_BACKWARD_WHEEL_JUMP = (-1.0, 0.0)
+
+LAST_POSE_INSTEAD = 'matched from the last pose instead'
+FROM_PREVIOUS_MOTION = 'The match that started from the previous motion'
+FEW_RAYS_COUNT = 'Fewer than half of the rays'
 
 PILLAR = (4.80, 1.10, 5.20, 1.50)
 
@@ -100,13 +128,27 @@ MAX_SPEED = 1.0
 MAX_TURN_RATE = 1.0
 REST = (3.0, 2.5, 0.0)
 
+HALF_TURN = math.radians(180.0)
+THIRD_OF_A_TURN = math.radians(120.0)
+BACKING_FIELD_OF_VIEW = math.radians(200.0)
+BACKING_START = (6.0, 1.0, 0.0)
+BACKING_STEPS = 15
+
+NEVER_REACHED = 100.0
+MOST_OVERLAP_OF_A_KEYFRAME = 0.9
+TURN = math.radians(20.0)
+TURNS = 3
+
 RAYS_OF_A_THIRD = SCAN_SIZE // 3
+SHARE_BELOW_A_THIRD = 0.3
 SMALL_TURN = 0.05
-SHIPPED_START = {'keyframe_distance': 0.50, 'keyframe_angle': 0.0873,
-                 'start_from_previous_motion': True}
+# The most scans that a best effort publisher sends.
+LOSSY_SCANS = 10
+SHORT_STEP = 0.02
 STEP = 0.1
 SCANS_BEFORE_PAUSE = 5
 SCANS_IN_PAUSE = 10
+SCANS_IN_LONG_PAUSE = 49
 
 
 @pytest.mark.launch_test
@@ -119,8 +161,21 @@ def generate_test_description():
                                      LIMITED_NODE),
         NARROW_NODE: interface_node({'mode': 'odometry',
                                      't_bound': SMALL_TURN}, NARROW_NODE),
-        PAUSED_NODE: interface_node({'mode': 'odometry', **SHIPPED_START},
-                                    PAUSED_NODE),
+        NO_WALL_NODE: interface_node({'mode': 'odometry'}, NO_WALL_NODE),
+        LOW_SHARE_NODE: interface_node(
+            {'mode': 'odometry',
+             'keyframe_seen_share': SHARE_BELOW_A_THIRD}, LOW_SHARE_NODE),
+        LOW_REPLACEMENT_NODE: interface_node(
+            {'mode': 'odometry', 't_bound': SMALL_TURN,
+             'keyframe_replacement_share': SHARE_BELOW_A_THIRD},
+            LOW_REPLACEMENT_NODE),
+        **{name: interface_node({'mode': 'odometry', **SHIPPED_START}, name)
+           for name in (HALF_TURN_NODE, THIRD_OF_A_TURN_NODE, BACKING_NODE,
+                        PAUSED_NODE, NARROW_PAUSED_NODE)},
+        OVERLAP_NODE: interface_node(
+            {'mode': 'odometry', 'keyframe_distance': NEVER_REACHED,
+             'keyframe_angle': NEVER_REACHED,
+             'keyframe_overlap': MOST_OVERLAP_OF_A_KEYFRAME}, OVERLAP_NODE),
         BOUNDED_NODE: interface_node({'mode': 'odometry'}, BOUNDED_NODE),
         FIXED_NODE: interface_node({'mode': 'odometry', 'xy_bound': 0.0},
                                    FIXED_NODE),
@@ -131,7 +186,8 @@ def generate_test_description():
                                  'start_from_wheel_odometry': True,
                                  'odom_frame_id': ODOM_FRAME}, name)
            for name in (WHEEL_NODE, JUMPING_WHEEL_NODE,
-                        UPSIDE_DOWN_WHEEL_NODE)},
+                        NARROW_JUMPING_WHEEL_NODE, NARROW_WHEEL_NODE,
+                        BEHIND_WALL_NODE, UPSIDE_DOWN_WHEEL_NODE)},
     }
     return (
         launch.LaunchDescription(
@@ -170,12 +226,6 @@ class OdometryCase(NodeCase):
         cls.harness.call('stop')
         cls.harness.destroy_node()
         super().tearDownClass()
-
-    def assert_silent(self, proc_output, text, process):
-        """Require that a node does not write a text within a second."""
-        with self.assertRaises(AssertionError):
-            proc_output.assertWaitFor(text, process=process, timeout=1,
-                                      stream='stderr')
 
 
 class TestShippedDrive(OdometryCase):
@@ -223,6 +273,110 @@ class TestShippedDrive(OdometryCase):
             [pose_of(stamped.pose)
              for stamped in self.harness.paths[-1].poses],
             [pose_of(message.pose) for message in self.harness.poses])
+
+
+class NarrowDriveCase(OdometryCase):
+    """
+    A drive over several keyframes with a laser that sees part of a turn.
+
+    The information of a scan grows with the number of its rays, so the
+    deviation of a pose grows about as the square root of a turn over the field
+    of view. The tolerances of the same drive with a whole turn grow by that
+    factor.
+    """
+
+    field_of_view = 2.0 * math.pi
+
+    def assert_followed(self, poses, pillar=None):
+        """Require a pose for each scan after the first, and a true last one."""
+        def scan(index):
+            return build_narrow_scan(stamp_of(index), poses[index],
+                                     self.field_of_view, pillar)
+
+        self.harness.publish(scan(0))
+        self.harness.spin()
+        for index in range(1, len(poses)):
+            self.assertIsNotNone(
+                self.harness.step_after(scan(index)),
+                'scan %d of the drive led to no odometry' % index)
+
+        growth = math.sqrt(2.0 * math.pi / self.field_of_view)
+        self.assert_pose(pose_of(self.harness.poses[-1].pose),
+                         relative(poses[0], poses[-1]),
+                         growth * DRIVE_POSITION_TOLERANCE,
+                         growth * DRIVE_HEADING_TOLERANCE,
+                         'at the end of the drive')
+
+
+class TestDriveWithHalfATurn(NarrowDriveCase):
+
+    node_name = HALF_TURN_NODE
+    field_of_view = HALF_TURN
+
+    def test_a_laser_that_sees_half_a_turn_is_followed(self):
+        """Follow the drive of the shipped file with 180 degrees."""
+        self.assert_followed(drive_poses(), PILLAR)
+
+
+class TestDriveWithAThirdOfATurn(NarrowDriveCase):
+
+    node_name = THIRD_OF_A_TURN_NODE
+    field_of_view = THIRD_OF_A_TURN
+
+    def test_a_laser_that_sees_a_third_of_a_turn_is_followed(self):
+        """Follow the drive of the shipped file with 120 degrees."""
+        self.assert_followed(drive_poses(), PILLAR)
+
+
+class TestDriveBackwards(NarrowDriveCase):
+
+    node_name = BACKING_NODE
+    field_of_view = BACKING_FIELD_OF_VIEW
+
+    def distance_to_the_line(self, pose):
+        """
+        Return how far behind the laser its first and last end-point join.
+
+        It is the bisector, up to the line, of the triangle of the laser and
+        the two end-points.
+        """
+        ranges = narrow_room_scan(pose, self.field_of_view)
+        first, last = ranges[0], ranges[-1]
+        half_blind_sector = math.pi - self.field_of_view / 2.0
+        return (2.0 * first * last * math.cos(half_blind_sector)
+                / (first + last))
+
+    def test_a_laser_that_backs_up_past_its_end_points_is_followed(self):
+        """
+        Follow a laser of 200 degrees that drives backwards.
+
+        The line between the first and the last end-point of a keyframe passes
+        behind the laser, nearer than the distance to the next keyframe. The
+        laser therefore crosses that line before a new keyframe comes.
+        """
+        self.assertLess(self.distance_to_the_line(BACKING_START) + STEP,
+                        SHIPPED_START['keyframe_distance'])
+
+        self.assert_followed([compose(BACKING_START, (-STEP * step, 0.0, 0.0))
+                              for step in range(BACKING_STEPS + 1)])
+
+
+class TestKeyframeByOverlap(NarrowDriveCase):
+
+    node_name = OVERLAP_NODE
+    field_of_view = THIRD_OF_A_TURN
+
+    def test_a_scan_with_a_low_overlap_becomes_the_keyframe(self):
+        """
+        Follow a laser of 120 degrees that turns on the spot past t_bound.
+
+        No distance and no angle makes a keyframe here, and each match starts
+        at the keyframe. At each turn of 20 degrees, a sixth of the rays look
+        past what the keyframe saw. A node that kept its first keyframe would
+        need a match of 60 degrees at the last scan, and t_bound allows 45.
+        """
+        self.assert_followed([compose(REST, (0.0, 0.0, TURN * step))
+                              for step in range(TURNS + 1)])
 
 
 class TestMotionLimits(OdometryCase):
@@ -283,13 +437,13 @@ class TestMotionLimits(OdometryCase):
         self.assert_pose(step, (0.0, 0.0, 0.2), STEP_TOLERANCE, TURN_TOLERANCE)
 
 
-class TestScansThatSeeTooLittle(OdometryCase):
+class TestScansThatSeePartOfATurn(OdometryCase):
     """
     Scans that see part of a turn, in a node that keeps every scan it can.
 
-    The end-points of a scan of a third of a turn, and the line that closes
-    them, do not go around the laser. No later scan could be matched against
-    such a scan, so it must not be kept.
+    The scan of a laser that sees a third of a turn is kept as the first scan.
+    A scan of a third of a turn does not replace a whole one of a laser that
+    sees the whole turn, because something seems to cover the laser.
     """
 
     node_name = NARROW_NODE
@@ -299,62 +453,157 @@ class TestScansThatSeeTooLittle(OdometryCase):
         super().setUpClass()
         cls.next_index = 0
 
-    def send(self, seen=lambda ray: True, timeout=3.0):
+    def send(self, seen=lambda ray: True, timeout=3.0, rays=SCAN_SIZE):
         """
         Send the scan at the next pose, and return the step it leads to.
 
-        A ray that is not seen is missing.
+        A ray that is not seen is missing. The laser has the given number of
+        rays, from the one straight behind it.
         """
         index = self.next_index
         type(self).next_index += 1
-        ranges = noisy(room_scan(REST[0] + 0.02 * index, *REST[1:]),
+        ranges = noisy(room_scan(REST[0] + SHORT_STEP * index, *REST[1:]),
                        seed=index)
         return self.harness.step_after(scan_message(stamp_of(index), [
             distance if seen(ray) else float('inf')
-            for ray, distance in enumerate(ranges)]), timeout)
+            for ray, distance in enumerate(ranges[:rays])]), timeout)
 
     @staticmethod
     def in_the_first_third(ray):
         """Return whether a ray lies in the first third of the turn."""
         return ray < RAYS_OF_A_THIRD
 
-    def test_1_whole_scans_are_matched_after_a_first_third_of_a_turn(
-            self, proc_output, chord_localisation_narrow):
-        """Warn of a first scan of a third of a turn, and match from then."""
-        self.assertIsNone(self.send(self.in_the_first_third, 1.5))
-        proc_output.assertWaitFor('too little of a turn',
-                                  process=chord_localisation_narrow,
-                                  timeout=10, stream='stderr')
+    @staticmethod
+    def opposite_the_first_third(ray):
+        """Return whether a ray lies in the third across from the first."""
+        return SCAN_SIZE // 2 <= ray < SCAN_SIZE // 2 + RAYS_OF_A_THIRD
 
-        self.assertIsNone(self.send(timeout=1.5))
-        self.assertIsNotNone(self.send(), 'no odometry came after that scan')
-
-    def test_2_whole_scans_are_matched_after_a_third_in_the_middle(self):
-        """Match a third of a turn in a drive, and the scans after it."""
-        self.assertIsNotNone(self.send(self.in_the_first_third),
-                             'the third of a turn led to no odometry')
-
-        for _ in range(3):
-            self.assertIsNotNone(self.send(),
-                                 'no odometry came after that scan')
-
-    def test_3_a_match_without_a_result_gives_a_warning_and_no_output(
+    def test_1_a_match_without_a_result_gives_a_warning_and_no_output(
             self, proc_output, chord_localisation_narrow):
         """
         Warn when no ray of a scan has a wall to be compared with.
 
-        The scan that is kept misses the quarter of a turn behind the laser,
-        and the next one sees only the middle of that quarter.
+        The first scan is of a laser that sees a third of a turn, and the next
+        one sees only the third across from it.
         """
-        self.assertIsNotNone(self.send(
-            lambda ray: SCAN_SIZE // 8 < ray < SCAN_SIZE * 7 // 8))
+        self.assertIsNone(self.send(timeout=1.5, rays=RAYS_OF_A_THIRD))
 
-        self.assertIsNone(self.send(
-            lambda ray: min(ray, SCAN_SIZE - ray) < SCAN_SIZE // 12, 1.5))
-        proc_output.assertWaitFor('no result',
+        self.assertIsNone(self.send(self.opposite_the_first_third, 1.5))
+        proc_output.assertWaitFor('no result, because it started outside the '
+                                  'scan that it is matched against or because '
+                                  'no ray had both a range and a wall to be '
+                                  'compared with',
                                   process=chord_localisation_narrow,
                                   timeout=10, stream='stderr')
+
+    def test_2_a_first_scan_of_a_third_of_a_turn_starts_the_odometry(
+            self, proc_output, chord_localisation_narrow):
+        """
+        Match a whole scan against a first scan of a third of a turn, and warn.
+
+        Two thirds of the rays of the whole scan have no wall to be compared
+        with. The scan between the two got no pose, so the step is two steps
+        long.
+        """
+        message = self.send()
+
+        self.assertIsNotNone(message, 'no odometry came after that scan')
+        self.assert_pose(pose_of(message.pose.pose),
+                         (2.0 * SHORT_STEP, 0.0, 0.0),
+                         STEP_TOLERANCE, TURN_TOLERANCE)
+        proc_output.assertWaitFor(FEW_RAYS_COUNT,
+                                  process=chord_localisation_narrow,
+                                  timeout=10, stream='stderr')
+
+    def test_3_a_third_of_a_turn_does_not_replace_a_whole_scan(self):
+        """
+        Match a third of a turn in a drive, and the third across from it.
+
+        Both are matched against the whole scan before them. A node that kept
+        the first of the two would have no result for the second.
+        """
+        self.assertIsNotNone(self.send(self.in_the_first_third),
+                             'the third of a turn led to no odometry')
+
+        self.assertIsNotNone(self.send(self.opposite_the_first_third),
+                             'the opposite third led to no odometry')
         self.assertIsNotNone(self.send(), 'no odometry came after that scan')
+
+
+def scan_covered_but_for_a_third(first_ray=0):
+    """Return the ranges of a whole turn of which only a third is seen."""
+    seen = range(first_ray, first_ray + RAYS_OF_A_THIRD)
+    return [distance if ray in seen else float('inf')
+            for ray, distance in enumerate(room_scan(*REST))]
+
+
+class TestFirstScanThatCannotBeTheKeyframe(OdometryCase):
+
+    node_name = NO_WALL_NODE
+
+    def test_a_first_scan_that_sees_too_little_does_not_start_the_odometry(
+            self, proc_output, chord_localisation_no_wall):
+        """
+        Warn of first scans that see too little, and start at a whole scan.
+
+        A wall joins the end-points of two neighbouring rays. One scan has a
+        single ray with a range, and one has none. The third one is of a laser
+        that sees a whole turn and is covered but for a third of it.
+        """
+        single_ray = [distance if ray == 0 else float('inf')
+                      for ray, distance in enumerate(room_scan(*REST))]
+        no_ray = [float('inf')] * SCAN_SIZE
+
+        for index, ranges in enumerate(
+                (single_ray, no_ray, scan_covered_but_for_a_third())):
+            self.assertIsNone(self.harness.step_after(
+                scan_message(stamp_of(index), ranges), 1.5))
+        proc_output.assertWaitFor('The first scan',
+                                  process=chord_localisation_no_wall,
+                                  timeout=10, stream='stderr')
+
+        self.assertIsNone(self.harness.step_after(
+            build_scan(stamp_of(3), REST), 1.5))
+        self.assertIsNotNone(
+            self.harness.step_after(build_scan(stamp_of(4), REST)),
+            'the whole scan did not start the odometry')
+
+
+class TestLowerSeenShare(OdometryCase):
+
+    node_name = LOW_SHARE_NODE
+
+    def test_a_covered_first_scan_starts_the_odometry(self):
+        """Start at a third of the rays when the setting asks for less."""
+        self.assertIsNone(self.harness.step_after(
+            scan_message(stamp_of(0), scan_covered_but_for_a_third()), 1.5))
+
+        self.assertIsNotNone(
+            self.harness.step_after(build_scan(stamp_of(1), REST)),
+            'the covered scan did not start the odometry')
+
+
+class TestLowerReplacementShare(OdometryCase):
+
+    node_name = LOW_REPLACEMENT_NODE
+
+    def test_a_covered_scan_replaces_the_keyframe(self):
+        """
+        Take a third of the rays as the keyframe when the setting allows it.
+
+        The last scan sees only the third across from that keyframe, so none of
+        its rays has a wall to be compared with.
+        """
+        self.assertIsNone(self.harness.step_after(
+            build_scan(stamp_of(0), REST), 1.5))
+        self.assertIsNotNone(
+            self.harness.step_after(
+                scan_message(stamp_of(1), scan_covered_but_for_a_third())),
+            'the covered scan led to no odometry')
+
+        self.assertIsNone(self.harness.step_after(
+            scan_message(stamp_of(2),
+                         scan_covered_but_for_a_third(SCAN_SIZE // 2)), 1.5))
 
 
 class TestPausedDrive(OdometryCase):
@@ -388,6 +637,42 @@ class TestPausedDrive(OdometryCase):
         self.assertIsNotNone(message, 'no odometry came after the start')
         self.assert_pose(pose_of(message.pose.pose), (STEP, 0.0, 0.0),
                          STEP_TOLERANCE, TURN_TOLERANCE)
+
+
+class TestNarrowLaserThatStopsInAPause(OdometryCase):
+
+    node_name = NARROW_PAUSED_NODE
+
+    def test_a_motion_that_did_not_go_on_is_left_out(
+            self, proc_output, chord_localisation_narrow_paused):
+        """
+        Match the scan after a pause from the last pose, and say so.
+
+        A laser of 270 degrees drives one step backwards and then stands still
+        while scans go missing. The previous motion puts the next scan 4.9 m
+        further back, in the sector that the keyframe did not see. The match
+        from there has a result too, near its start.
+        """
+        rest = compose(REST, (-STEP, 0.0, 0.0))
+        poses = ((0, REST), (1, rest), (1 + SCANS_IN_LONG_PAUSE, rest))
+        first, second, third = (
+            build_narrow_scan(stamp_of(index), pose, NARROW_FIELD_OF_VIEW)
+            for index, pose in poses)
+        self.harness.publish(first)
+        self.harness.spin()
+        self.assertIsNotNone(self.harness.step_after(second))
+        self.assert_silent(proc_output, LAST_POSE_INSTEAD,
+                           chord_localisation_narrow_paused)
+
+        message = self.harness.step_after(third)
+
+        self.assertIsNotNone(message, 'no odometry came after the pause')
+        self.assert_pose(pose_of(message.pose.pose), (0.0, 0.0, 0.0),
+                         STEP_TOLERANCE, TURN_TOLERANCE)
+        for text in (FROM_PREVIOUS_MOTION, LAST_POSE_INSTEAD):
+            proc_output.assertWaitFor(text,
+                                      process=chord_localisation_narrow_paused,
+                                      timeout=10, stream='stderr')
 
 
 class TestResultOnTheBound(OdometryCase):
@@ -452,17 +737,20 @@ class TestBestEffortScans(OdometryCase):
     node_name = BEST_EFFORT_NODE
 
     def test_scans_of_a_best_effort_publisher_are_received(self):
-        """Match scans whose publisher does not promise their delivery."""
+        """
+        Match scans whose publisher does not promise their delivery.
+
+        The first scans can be lost while the node still looks for the new
+        publisher, so the publisher goes on until odometry arrives.
+        """
         publisher = self.harness.create_publisher(
             LaserScan, '/base_scan', qos_profile_sensor_data)
         self.harness.wait_for_peers([publisher])
-        publisher.publish(build_scan(stamp_of(0), REST))
-        self.harness.spin()
-
-        publisher.publish(build_scan(stamp_of(1), REST))
-        self.assertTrue(self.harness.spin_until(
-            lambda: self.harness.odometry, 5.0),
-            'the scans of the best effort publisher led to no odometry')
+        for index in range(LOSSY_SCANS):
+            publisher.publish(build_scan(stamp_of(index), REST))
+            if self.harness.spin_until(lambda: self.harness.odometry, SETTLE):
+                return
+        self.fail('the scans of the best effort publisher led to no odometry')
 
 
 class WheelStartCase(OdometryCase):
@@ -476,6 +764,7 @@ class WheelStartCase(OdometryCase):
 
     sensor_frame = SENSOR_FRAME
     roll = 0.0
+    first_angle = -math.pi
     step = (0.35, 0.25, 0.2)
 
     @classmethod
@@ -483,23 +772,31 @@ class WheelStartCase(OdometryCase):
         super().setUpClass()
         cls.transform_publisher = cls.harness.create_publisher(
             TFMessage, '/tf', 10)
+        cls.harness.wait_for_subscriber(cls.transform_publisher,
+                                        cls.node_name)
 
-    def send(self, index, pose, wheel_error=0.0):
+    def ranges_at(self, pose):
+        """Return the ranges that the laser sees from a pose, without noise."""
+        return room_scan(*pose, pillar=PILLAR)
+
+    def send(self, index, pose, wheel_error=(0.0, 0.0)):
         """
         Send the laser's transform, then its scan, and return the answer.
 
-        The wheels put the laser further along x by their error.
+        The wheels put the laser further along x and y by their error.
         """
-        wheel_pose = (pose[0] + wheel_error, *pose[1:])
+        wheel_pose = (pose[0] + wheel_error[0], pose[1] + wheel_error[1],
+                      pose[2])
         self.transform_publisher.publish(TFMessage(transforms=[
             planar_transform(ODOM_FRAME, self.sensor_frame, wheel_pose,
                              self.roll, stamp_of(index))]))
         self.harness.spin(0.5)
 
-        ranges = noisy(room_scan(*pose, pillar=PILLAR), seed=index)
+        ranges = noisy(self.ranges_at(pose), seed=index)
         return self.harness.step_after(
             scan_message(stamp_of(index),
                          upside_down(ranges) if self.roll else ranges,
+                         first_angle=self.first_angle,
                          frame_id=self.sensor_frame),
             timeout=3.0)
 
@@ -543,7 +840,7 @@ class TestWheelsThatJump(WheelStartCase):
         self.assertIsNotNone(message, 'the jump led to no odometry')
         self.assert_pose(pose_of(message.pose.pose), (STEP, 0.0, 0.0),
                          STEP_TOLERANCE, TURN_TOLERANCE)
-        proc_output.assertWaitFor('matched from the last pose instead',
+        proc_output.assertWaitFor(LAST_POSE_INSTEAD,
                                   process=chord_localisation_jumping_wheel,
                                   timeout=10, stream='stderr')
         self.assert_silent(proc_output, ON_THE_BOUND,
@@ -553,6 +850,115 @@ class TestWheelsThatJump(WheelStartCase):
         self.assertIsNotNone(message, 'no odometry came after the jump')
         self.assert_pose(pose_of(message.pose.pose), self.step,
                          STEP_TOLERANCE, TURN_TOLERANCE)
+
+
+class NarrowWheelStartCase(WheelStartCase):
+    """A laser of 270 degrees, which does not see the wall behind it."""
+
+    first_angle = NARROW_FIRST_ANGLE
+
+    def ranges_at(self, pose):
+        """Return the ranges that the laser sees from a pose, without noise."""
+        return narrow_room_scan(pose, NARROW_FIELD_OF_VIEW, PILLAR)
+
+
+class TestNarrowLaserWithWheelsThatJump(NarrowWheelStartCase):
+
+    node_name = NARROW_JUMPING_WHEEL_NODE
+    sensor_frame = NARROW_JUMPING_FRAME
+
+    def test_1_a_jump_into_the_unseen_part_leaves_the_wheels_out(
+            self, proc_output, chord_localisation_narrow_jumping_wheel):
+        """
+        Match the scan at the jump from the last pose, and warn.
+
+        The wheels put that scan 5 m behind the laser. From there the rays pass
+        through the sector that the keyframe did not see and meet the walls
+        ahead, so the match from the wheels has a result too, near its start.
+        The result that is kept lies well within the bounds around the last
+        pose, so the warning about the bounds must not come.
+        """
+        self.send(0, REST)
+
+        message = self.send(1, compose(REST, (STEP, 0.0, 0.0)),
+                            BACKWARD_WHEEL_JUMP)
+
+        self.assertIsNotNone(message, 'the jump led to no odometry')
+        self.assert_pose(pose_of(message.pose.pose), (STEP, 0.0, 0.0),
+                         STEP_TOLERANCE, TURN_TOLERANCE)
+        proc_output.assertWaitFor(
+            LAST_POSE_INSTEAD,
+            process=chord_localisation_narrow_jumping_wheel,
+            timeout=10, stream='stderr')
+        self.assert_silent(proc_output, ON_THE_BOUND,
+                           chord_localisation_narrow_jumping_wheel)
+
+    def test_2_a_short_jump_into_the_unseen_part_leaves_them_out_too(self):
+        """
+        Match the scan at a jump of 1 m backwards from the last pose.
+
+        The wheels put that scan behind the laser, but nearer than the line
+        between the first and the last end-point of the keyframe.
+        """
+        near = compose(REST, (STEP, 0.0, 0.0))
+        jump = [sum(errors) for errors in
+                zip(BACKWARD_WHEEL_JUMP, SHORT_BACKWARD_WHEEL_JUMP)]
+
+        message = self.send(2, compose(near, (STEP, 0.0, 0.0)), jump)
+
+        self.assertIsNotNone(message, 'the short jump led to no odometry')
+        self.assert_pose(pose_of(message.pose.pose), (STEP, 0.0, 0.0),
+                         STEP_TOLERANCE, TURN_TOLERANCE)
+
+
+class TestWheelsThatJumpBehindAWall(NarrowWheelStartCase):
+
+    node_name = BEHIND_WALL_NODE
+    sensor_frame = BEHIND_WALL_FRAME
+    beside_wall = (1.5, 2.5, 1.2)
+    jump = (-3.80, 0.72)
+
+    def test_a_match_of_one_ray_does_not_win(
+            self, proc_output, chord_localisation_behind_wall):
+        """
+        Keep the match that all rays fit over one that a single ray fits.
+
+        The wheels put the scan 2.3 m behind the wall at x = 0. In the match
+        from there one ray of 271 meets a wall that the keyframe saw, and a
+        match can fit one ray exactly, whatever its noise.
+        """
+        self.send(0, self.beside_wall)
+
+        message = self.send(
+            1, compose(self.beside_wall, (STEP, 0.0, 0.0)), self.jump)
+
+        self.assertIsNotNone(message, 'the jump led to no odometry')
+        self.assert_pose(pose_of(message.pose.pose), (STEP, 0.0, 0.0),
+                         STEP_TOLERANCE, TURN_TOLERANCE)
+        self.assert_silent(proc_output, FEW_RAYS_COUNT,
+                           chord_localisation_behind_wall)
+
+
+class TestNarrowLaserThatBacksUpFar(NarrowWheelStartCase):
+
+    node_name = NARROW_WHEEL_NODE
+    sensor_frame = NARROW_FRAME
+    step = (-2.75, 0.0, 0.0)
+
+    def test_a_true_start_outside_what_the_keyframe_saw_is_kept(
+            self, proc_output, chord_localisation_narrow_wheel):
+        """
+        Measure a long step backwards that the wheels tell rightly.
+
+        It ends 0.25 m from the wall behind the laser, in the sector that the
+        keyframe did not see. The match from the last pose is cut at xy_bound,
+        and neither that nor the last pose may be warned of.
+        """
+        self.assert_pose(self.measured_step(), self.step,
+                         STEP_TOLERANCE, TURN_TOLERANCE)
+        for text in (LAST_POSE_INSTEAD, ON_THE_BOUND):
+            self.assert_silent(proc_output, text,
+                               chord_localisation_narrow_wheel)
 
 
 class TestUpsideDownWheelStart(WheelStartCase):

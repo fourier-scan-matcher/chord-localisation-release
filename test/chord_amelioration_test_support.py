@@ -162,9 +162,15 @@ def heading_tolerance(ranges):
 
 
 class AmeliorationHarness(NodeHarness):
-    """Drives a node in the correcting mode and collects what it publishes."""
+    """
+    Drives a node in the correcting mode and collects what it publishes.
 
-    def __init__(self, node_name=NODE_NAME):
+    A test with several nodes can give each topics of its own. A message that
+    is still on its way then cannot reach the node that the test starts next.
+    """
+
+    def __init__(self, node_name=NODE_NAME, estimate_topic='/amcl_pose',
+                 scan_topic='/base_scan'):
         super().__init__(node_name, ('start', 'stop', 'correct_once'))
 
         self.corrected = []
@@ -187,9 +193,9 @@ class AmeliorationHarness(NodeHarness):
 
         self.map_publisher = self.create_publisher(
             OccupancyGrid, '/map', latched)
-        self.scan_publisher = self.create_publisher(LaserScan, '/base_scan', 1)
+        self.scan_publisher = self.create_publisher(LaserScan, scan_topic, 1)
         self.estimate_publisher = self.create_publisher(
-            PoseWithCovarianceStamped, '/amcl_pose', 1)
+            PoseWithCovarianceStamped, estimate_topic, 1)
         self.static_transform_publisher = self.create_publisher(
             TFMessage, '/tf_static', latched)
 

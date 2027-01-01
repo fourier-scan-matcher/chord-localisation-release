@@ -96,6 +96,9 @@ class TestStartupContract(NodeCase):
         expected = {
             'keyframe_distance': 0.50,
             'keyframe_angle': 0.0873,
+            'keyframe_overlap': 0.0,
+            'keyframe_seen_share': 0.5,
+            'keyframe_replacement_share': 0.518,
             'start_from_previous_motion': True,
             'max_speed': 0.0,
             'max_turn_rate': 0.0,

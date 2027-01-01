@@ -1,8 +1,8 @@
 <?xml version="1.0"?>
 <package format="3">
   <name>chord_localisation</name>
-  <version>1.0.0</version>
-  <description>CHORD (Coarse-to-fine Harmonic Optimisation of Range Data): Correspondenceless matching of panoramic 2D lidar scans by harmonics 0 to K of the scan, jointly in x, y and heading, for lidar odometry and for correction of a pose estimate against an occupancy grid.</description>
+  <version>2.0.0</version>
+  <description>CHORD (Coarse-to-fine Harmonic Optimisation of Range Data): Correspondenceless matching of 2D lidar scans by harmonics 0 to K of the scan, jointly in x, y and heading, for lidar odometry and for correction of a pose estimate against an occupancy grid.</description>
   <maintainer email="alexandros.filotheou@gmail.com">Alexandros Filotheou</maintainer>
   <author email="alexandros.filotheou@gmail.com">Alexandros Filotheou</author>
   <license file="LICENSE">MIT</license>

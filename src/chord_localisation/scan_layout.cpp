@@ -20,6 +20,7 @@
 
 #include "chord_localisation/scan_layout.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <limits>
@@ -71,6 +72,27 @@ NearestRay nearestRay(double angle_rad, double turn_rad,
   return {static_cast<std::size_t>(wrapped), std::abs(position - nearest)};
 }
 
+/** @brief Returns the change of a range from one ray to the next, which is the
+ * smaller one of those on the two sides of a ray, or 0 when they differ in
+ * sign. So it follows a wall and does not reach across a jump. */
+double slopeAt(std::span<const double> ranges, std::size_t ray)
+{
+  const std::size_t count = ranges.size();
+  const double before = ranges[(ray + count - 1) % count];
+  const double after = ranges[(ray + 1) % count];
+  if (isMissing(before) || isMissing(after))
+  {
+    return 0.0;
+  }
+  const double rise = ranges[ray] - before;
+  const double next_rise = after - ranges[ray];
+  if (rise * next_rise <= 0.0)
+  {
+    return 0.0;
+  }
+  return std::abs(rise) < std::abs(next_rise) ? rise : next_rise;
+}
+
 }  // namespace
 
 WholeTurnScan layOutScan(const SensorScan& scan, std::size_t ray_count)
@@ -94,6 +116,8 @@ WholeTurnScan layOutScan(const SensorScan& scan, std::size_t ray_count)
     distances[nearest.ray] = nearest.distance;
     laid_out.ranges[nearest.ray] = is_valid ? range : none;
   }
+  laid_out.rays_in_view = static_cast<std::size_t>(std::ranges::count_if(
+    distances, [](double distance) { return distance < none; }));
   return laid_out;
 }
 
@@ -107,6 +131,47 @@ std::vector<double> rangesAlongRays(const WholeTurnScan& whole_turn,
       whole_turn.turn_rad, whole_turn.ranges.size()).ray];
   }
   return ranges;
+}
+
+/** @details Each end-point moves to where the still sensor sees it, and goes to
+ * the ray nearest to it. Its range follows the wall from the end-point to that
+ * ray. Of several end-points on one ray the nearest hides the others. A ray to
+ * which none goes is missing, because the still sensor sees there what the
+ * moving one did not. */
+std::vector<double> scanFromOnePose(std::span<const double> ranges,
+  const Pose& velocity, const RayTimes& times)
+{
+  const std::size_t count = ranges.size();
+  const double rays = static_cast<double>(count);
+  const std::vector<Point>& directions = rayDirections(count);
+  std::vector<double> still(count, none);
+  for (std::size_t i = 0; i < count; ++i)
+  {
+    if (isMissing(ranges[i]))
+    {
+      continue;
+    }
+    const double ray = static_cast<double>(i);
+    const double time_s = times.first_s + ray * times.spacing_s;
+    const double turn = time_s * velocity.heading;
+    const Point& direction = directions[i];
+    const Point along{
+      std::cos(turn) * direction.x - std::sin(turn) * direction.y,
+      std::sin(turn) * direction.x + std::cos(turn) * direction.y};
+    const Point shift{-time_s * velocity.x, -time_s * velocity.y};
+    const double seen_ahead =
+      ranges[i] + along.x * shift.x + along.y * shift.y;
+    const double seen_left = along.x * shift.y - along.y * shift.x;
+    const double position = ray + (turn + std::atan2(seen_left, seen_ahead)) *
+      rays / whole_turn_rad;
+    const double nearest = std::round(position);
+    const double range = std::hypot(seen_ahead, seen_left) +
+      (nearest - position) * slopeAt(ranges, i);
+    const auto target = static_cast<std::size_t>(
+      nearest - rays * std::floor(nearest / rays));
+    still[target] = std::min(still[target], range);
+  }
+  return still;
 }
 
 /** @details The comparison is false for a number of rays that is infinite or
