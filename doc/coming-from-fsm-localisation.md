@@ -14,7 +14,7 @@ Unlike `fsm_localisation`, the package does not use CGAL.
 
 These parameters belong to the matcher of `fsm_localisation` and do not exist here: `min_magnification_size`, `max_magnification_size`, `num_iterations`, `max_counter`, `ray_search`, `enforce_early_gearup`, `enforce_translation_bound`, `recover_on_failed_sift` and `map_scan_method`.
 
-These parameters exist only here: `range_noise`, `map_noise`, `covariance_source`, `jump_edges`, and those of the section [Settings of the CHORD estimate](../README.md#settings-of-the-chord-estimate).
+These parameters exist only here: `corrects_sweep`, `range_noise`, `map_noise`, `covariance_source`, `jump_edges`, `keyframe_overlap`, `keyframe_seen_share`, `keyframe_replacement_share`, and those of the section [Settings of the CHORD estimate](parameters.md#settings-of-the-chord-estimate).
 
 ## The same name, another behaviour
 
@@ -24,6 +24,8 @@ The parameters, the inputs and the outputs of the table have the same name in bo
 | --- | --- | --- |
 | Covariance on `lo_topic` | It is all zeros. | It is the covariance of the match, or the squares of the bounds when the match has none. |
 | Covariance of a corrected pose | It is always that of the incoming estimate. | `covariance_source` chooses. The default is that of the incoming estimate. |
+| Time at which a published pose holds | It is about the middle of the scan. | It is the stamp of the scan, unless `corrects_sweep` is off. The pose therefore holds half a turn of the scanner earlier. At 1 m/s and 10 scans per second it lies 0.05 m further back (derived). In amelioration mode it is the stamp of the estimate, when the wheel odometry is in the transform tree. |
+| `odom_frame_id` | Only odometry mode reads it, with `start_from_wheel_odometry`. | Amelioration mode reads it too, with `corrects_sweep`. |
 | `xy_bound` and `t_bound` | They bound the random poses from which a match recovers. | They bound every result around the start of its match, and the node warns of a result on a bound. The default of `t_bound` is 0.786 and not pi/4. |
 | `max_recoveries` | A correction that uses up its recoveries is refused. | Restarts happen only with `range_noise`. The best result is published when all of them fail, with a warning. |
 | `rng_seed` | It seeds one generator for each thread. | It seeds one generator for the node, which is used only with `range_noise`. |

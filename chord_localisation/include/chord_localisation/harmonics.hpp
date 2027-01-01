@@ -94,10 +94,21 @@ struct ScanSlopes
  * jump moves with the nearer wall, so its relative size is that of the nearer
  * range.
  *
- * @param[in]  ranges  The scan. Every range is positive and finite.
+ * Only a change between two finite ranges counts. A ray with one such change
+ * beside it is the end of a run. It lies on the wall of the two rays before it
+ * when the inverse of its range differs from that of the range to the straight
+ * line through their end-points by no more than the noise explains, and when
+ * the line crosses the ray by more than the noise explains. The limit gives
+ * that noise. The ray then has the slopes of that line, and the change beside
+ * it is not cut. Otherwise, and in a run of two rays, it takes its whole slope
+ * from that change, or has the slopes 0 when the change is cut. A ray with no
+ * such change, and a ray with no finite range, has the slopes 0.
+ *
+ * @param[in]  ranges  The scan. Every range is positive. A ray with no range is
+ * infinite.
  * @param[in]  limit_m The limit on a range difference, in metres. It may be
  * infinite.
- * @param[out] slopes  The slopes. Its two lists already have one entry per ray.
+ * @param[out] slopes  The slopes. Its lists already have one entry per ray.
  */
 void limitedSlopes(std::span<const double> ranges, double limit_m,
   ScanSlopes& slopes);

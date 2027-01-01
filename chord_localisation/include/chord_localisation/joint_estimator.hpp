@@ -125,9 +125,10 @@ struct Parameters
 struct Estimate
 {
   Pose pose;
-  /** @brief The virtual scan at the pose. A ray that stops at a gap of the
-   * reference, or at a jump that the setting `jump_edges` leaves unseen, is
-   * missing. */
+  /** @brief The virtual scan at the pose. A ray that does not stop at a wall
+   * of the reference is missing. So is a ray that meets a one-sided wall from
+   * behind, or that stops at a jump that the setting `jump_edges` leaves
+   * unseen. */
   std::vector<double> scan;
   /** @brief The mean or the median of the absolute range differences at the
    * pose, whichever the acceptance test takes, in metres. It is infinite when
@@ -140,10 +141,10 @@ struct Estimate
   double casting_s;
   /** @brief The covariance of the pose in x, y and heading, in square
    * metres, metres times radians and square radians. It says how far the
-   * noise of the ranges moves the pose, and it takes the reference as right.
-   * A result has none when its limit is 0 or not finite, when three rays or
-   * fewer lie within the limit, or when these rays do not fix the pose. It has
-   * none either when one ray alone fixes a direction. */
+   * noise of the ranges moves the pose, and it takes the reference as right. A
+   * result has none when its limit is 0 or not finite, or when the rays within
+   * the limit do not fix the pose. It has none either when one ray alone fixes
+   * a direction. So a covariance takes at least four rays. */
   std::optional<Eigen::Matrix3d> covariance{};
 };
 
@@ -154,10 +155,11 @@ using RestartSource = std::function<Pose()>;
  * @brief Matches a scan against one or several references by matching harmonics
  * 0 to K of the scan and of a virtual scan jointly in x, y and heading.
  *
- * A ray that is missing from the scan (see isMissing), or that stops at a gap
- * of the reference, takes no part in the match. Neither does a ray that stops
- * at a jump of the reference, unless the setting `jump_edges` takes the jumps
- * for walls. The search for the heading takes them for walls whatever the
+ * A ray that is missing from the scan (see isMissing), or that does not stop at
+ * a wall of the reference, takes no part in the match. Neither does a ray that
+ * meets a one-sided wall from behind. A ray that stops at a jump of the
+ * reference takes no part either, unless the setting `jump_edges` takes the
+ * jumps for walls. The search for the heading takes them for walls whatever the
  * setting says. The first stages bridge short runs of missing rays.
  *
  * One pass over the schedule takes its start or the pose at the end of one of
@@ -198,8 +200,10 @@ class JointEstimator
    * results of all restarts fail too, it returns the one with the least
    * spread. Without the noise the match has no test and no restart.
    *
-   * It returns no result when the initial estimate lies outside the reference,
-   * or when no start ends at a pose where a ray counts.
+   * It returns no result when no start ends at a pose where a ray counts. It
+   * returns none either when the initial estimate lies outside the reference,
+   * unless that is the ring of an earlier scan with a gap. Around such a ring
+   * the initial estimate and the result may lie anywhere.
    *
    * @param[in] scan      A whole-turn scan, with as many rays as the
    * estimator was made for.
@@ -209,9 +213,10 @@ class JointEstimator
    * range difference, in metres, when the caller knows it. Only the
    * acceptance test uses it.
    * @param[in] restarts  Gives the poses of the starts after a failed
-   * acceptance test. Each lies inside the reference and within the bounds,
-   * because a start may be returned as it is. It may be empty when the match
-   * has no noise, since no pose is then taken from it.
+   * acceptance test. Each lies within the bounds, and inside the reference
+   * unless that is a ring with a gap, because a start may be returned as it is.
+   * It may be empty when the match has no noise, since no pose is then taken
+   * from it.
    * @throws std::invalid_argument when the scan has another number of rays
    * than the estimator was made for. Every match and every pass does so.
    */
@@ -225,16 +230,20 @@ class JointEstimator
    *
    * @param[in] scan       A whole-turn scan.
    * @param[in] references The rings of earlier scans, at their poses in one
-   * frame. There is at least one. The estimate lies inside the first one, so
-   * that is the ring of the latest scan. A wall counts on a ray when it lies
-   * at most a margin nearer than the farthest wall there. The margin is the
-   * limit on the range differences that the search for the heading finds.
+   * frame. There is at least one. With more than one, the estimate lies inside
+   * the first one, as `isInsideOneOfSeveral` says, so that is the ring of the
+   * latest scan. An initial estimate outside it has no result, also when the
+   * ring has a gap. A reference takes
+   * no part at a pose outside it. A wall counts on a ray when it lies at most a
+   * margin nearer than the farthest wall there. The margin is the limit on the
+   * range differences that the search for the heading finds.
    * @param[in] initial    The initial estimate. The bounds lie around it.
    * @param[in] range_difference_m The standard deviation of the noise on a
    * range difference, in metres, when the caller knows it. Only the
    * acceptance test uses it.
    * @param[in] restarts   Gives the poses of the starts after a failed
-   * acceptance test.
+   * acceptance test. With more than one reference, a pose outside the first one
+   * is left out and the next one is taken, so some have to lie inside it.
    */
   std::optional<Estimate> match(std::span<const double> scan,
     std::span<const Reference> references, const Pose& initial,
@@ -246,8 +255,8 @@ class JointEstimator
    *
    * @param[in] scan      A whole-turn scan.
    * @param[in] reference The map, or the ring of end-points of another scan.
-   * @param[in] start     The pose at which the steps begin. It lies inside the
-   * reference.
+   * @param[in] start     The pose at which the steps begin. It lies inside
+   * the reference, unless that is a ring with a gap.
    * @param[in] centre    The pose around which the bounds lie.
    */
   Estimate solve(std::span<const double> scan, const Reference& reference,
@@ -271,14 +280,17 @@ class JointEstimator
  *
  * A run of missing rays gets an edge that counts as a wall when it spans at
  * most `widest_bridge_rad`, from the measured ray before it to the one after
- * it. A wider run leaves a gap. The edge between two rays is a jump when the
- * range changes by more than `limit_deviations` robust deviations of the change
- * that the noise of the scan alone gives, beyond the larger change of the same
- * sign beside it.
+ * it. A wider run leaves a gap, which stops no ray, because the walls of the
+ * ring are one-sided. A pose may therefore lie outside a ring with a gap. In
+ * every such run the sensor is a vertex of the ring between the two end-points,
+ * so that the ring encloses what the scan saw and nothing else. The edge
+ * between two rays is a jump when the range changes by more than
+ * `limit_deviations` robust deviations of the change that the noise of the scan
+ * alone gives, beyond the larger change of the same sign beside it.
  *
  * @param[in] ranges     The scan.
  * @param[in] pose       The pose at which the scan was taken.
- * @param[in] parameters The settings of the estimate, which give the two
+ * @param[in] parameters The settings of the estimate, which give the
  * figures above.
  */
 Reference scanToReference(std::span<const double> ranges, const Pose& pose,
@@ -286,11 +298,12 @@ Reference scanToReference(std::span<const double> ranges, const Pose& pose,
 
 /**
  * @brief Returns a source of poses drawn evenly within the bounds of the
- * parameters around the initial estimate, each inside the reference.
+ * parameters around the initial estimate. Each pose lies inside the reference,
+ * unless that is the ring of an earlier scan with a gap.
  *
  * The source refers to the reference and to the engine, which must outlive it.
- * A call of it never returns when no pose within the bounds lies inside the
- * reference.
+ * A call of it never returns when each pose has to lie inside the reference and
+ * no pose within the bounds does.
  */
 RestartSource uniformRestarts(const Pose& initial, const Reference& reference,
   const Parameters& parameters, std::mt19937_64& engine);

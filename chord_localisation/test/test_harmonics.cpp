@@ -273,6 +273,523 @@ TEST_P(SlopesOnFlatWall, FollowAngleToNormal)
 INSTANTIATE_TEST_SUITE_P(RayCounts, SlopesOnFlatWall,
   ::testing::Values(360, 3600));
 
+class SlopesBesideMissingRays : public ::testing::TestWithParam<double>
+{
+};
+
+/**
+ * @brief A ray beside a ray with no range takes its slope from its wall alone,
+ * and a ray with no range has the slope 0. On a flat wall at the distance h the
+ * slopes at the bearing b are `h * tan b / cos b` and `tan b`.
+ *
+ * @details Inside the arc the tolerances are those of the central difference in
+ * SlopesOnFlatWall. The first and the last ray have a neighbour on one side
+ * only. The error of a one-sided difference of a function f over the ray
+ * spacing s is `s / 2 * max |f''|`. The second derivative is
+ * `h * (tan^2 b + 1 / cos^2 b) / cos b` for the slope and `1 / cos^2 b` for the
+ * relative slope. All of them grow up to the ends of the arc.
+ */
+TEST_P(SlopesBesideMissingRays, FollowWallAlone)
+{
+  const std::size_t ray_count = 360;
+  const std::size_t rays_to_a_side = 45;
+  const std::size_t first = ray_count / 2 - rays_to_a_side;
+  const std::size_t last = ray_count / 2 + rays_to_a_side;
+  const double distance_m = 2.0;
+  const double spacing = raySpacing(ray_count);
+  const double end_bearing = rayBearing(last, ray_count, 0.0);
+  const double tangent = std::tan(end_bearing);
+  const double cosine = std::cos(end_bearing);
+  const double central = spacing * spacing / 6.0;
+  const double one_sided = spacing / 2.0;
+  std::vector<double> ranges(ray_count,
+    std::numeric_limits<double>::infinity());
+  for (std::size_t i = first; i <= last; ++i)
+  {
+    ranges[i] = distance_m / std::cos(rayBearing(i, ray_count, 0.0));
+  }
+
+  const ScanSlopes slopes = slopesOf(ranges, GetParam());
+
+  for (std::size_t i = 0; i < ray_count; ++i)
+  {
+    SCOPED_TRACE(i);
+    if (i < first || i > last)
+    {
+      EXPECT_EQ(slopes.range[i], 0.0);
+      EXPECT_EQ(slopes.relative[i], 0.0);
+      continue;
+    }
+    const bool is_end = i == first || i == last;
+    const double tolerance = distance_m / cosine * (is_end ?
+      one_sided * (std::pow(tangent, 2) + 1.0 / (cosine * cosine)) :
+      central * (std::pow(tangent, 3) + 5.0 * tangent / (cosine * cosine)));
+    const double relative_tolerance = (is_end ? one_sided :
+      central * 2.0 * tangent) / (cosine * cosine);
+    const double bearing = rayBearing(i, ray_count, 0.0);
+    EXPECT_NEAR(slopes.range[i],
+      distance_m * std::tan(bearing) / std::cos(bearing), tolerance);
+    EXPECT_NEAR(slopes.relative[i], std::tan(bearing), relative_tolerance);
+  }
+}
+
+/** @brief The limits lie above every change of the range on the wall. */
+INSTANTIATE_TEST_SUITE_P(Limits, SlopesBesideMissingRays,
+  ::testing::Values(1.0, std::numeric_limits<double>::infinity()));
+
+/** @brief The last ray before a run of missing rays has the slopes 0 when a
+ * jump lies between it and its only neighbour, because no wall has the slope of
+ * a jump. */
+TEST(SlopesBesideJump, AreZeroAtRayWithNoOtherNeighbour)
+{
+  const std::size_t ray_count = 360;
+  const std::size_t measured_count = 90;
+  const double near_m = 2.0;
+  const double far_m = 5.0;
+  const double limit_m = 0.1;
+  std::vector<double> ranges(ray_count,
+    std::numeric_limits<double>::infinity());
+  std::fill_n(ranges.begin(), measured_count, near_m);
+  ranges[measured_count - 1] = far_m;
+
+  const ScanSlopes slopes = slopesOf(ranges, limit_m);
+
+  EXPECT_EQ(slopes.range[measured_count - 1], 0.0);
+  EXPECT_EQ(slopes.relative[measured_count - 1], 0.0);
+}
+
+/** @brief A wall seen at a flat angle, as a sensor in a corridor sees it. The
+ * rays that meet it are `measured_count` neighbours, and every other ray has no
+ * range. The wall runs along the bearing at which the angle would be 0. */
+struct FlatAngleWall
+{
+  std::size_t ray_count;
+  std::size_t first_ray;
+  std::size_t measured_count;
+  double distance_m;
+
+  /** @brief Returns the ray at a place in the run, on the circle of rays. */
+  std::size_t rayAt(std::size_t place) const
+  {
+    return (first_ray + place) % ray_count;
+  }
+
+  /** @brief Returns the angle between the wall and a ray of the run. It is the
+   * smallest at the last ray, where it is `least_spacings` ray spacings. */
+  double angleAt(std::size_t place) const
+  {
+    const std::size_t least_spacings = 3;
+    return static_cast<double>(measured_count - 1 - place + least_spacings) *
+      raySpacing(ray_count);
+  }
+
+  /** @brief Returns the range of a ray, `h / sin a` for the angle a to the wall
+   * at the distance h. */
+  double rangeAt(std::size_t place) const
+  {
+    return distance_m / std::sin(angleAt(place));
+  }
+
+  /** @brief Returns the relative slope at a ray. The angle to the wall falls as
+   * the bearing grows, so the slope of `ln(h / sin a)` is `1 / tan a`. */
+  double relativeSlopeAt(std::size_t place) const
+  {
+    return 1.0 / std::tan(angleAt(place));
+  }
+
+  /** @brief Returns the scan. */
+  std::vector<double> scan() const
+  {
+    std::vector<double> ranges(ray_count,
+      std::numeric_limits<double>::infinity());
+    for (std::size_t place = 0; place < measured_count; ++place)
+    {
+      ranges[rayAt(place)] = rangeAt(place);
+    }
+    return ranges;
+  }
+};
+
+/** @brief Returns a scan with its rays in the opposite order. */
+std::vector<double> mirrored(std::vector<double> ranges)
+{
+  std::ranges::reverse(ranges);
+  return ranges;
+}
+
+/** @brief The rounding error that a slope may have, as a share of it. */
+constexpr double slope_rounding = 1e-9;
+
+/** @brief A limit far below the change of the range between the last two rays
+ * of the walls at a flat angle, and far above the rounding of a range. */
+constexpr double flat_wall_limit_m = 1e-3;
+
+class SlopesAtEndOfFlatAngleWall : public ::testing::TestWithParam<std::size_t>
+{
+protected:
+
+  const FlatAngleWall wall_{360, GetParam(), 20, 1.2};
+  const std::size_t last_place_ = wall_.measured_count - 1;
+};
+
+/** @brief The last ray before a ray with no range has the analytic slope of the
+ * straight wall that it meets, although the range changes the most there. */
+TEST_P(SlopesAtEndOfFlatAngleWall, FollowWallAtLastRay)
+{
+  const std::size_t last = wall_.rayAt(last_place_);
+  const double relative = wall_.relativeSlopeAt(last_place_);
+  const double slope = relative * wall_.rangeAt(last_place_);
+
+  const ScanSlopes slopes = slopesOf(wall_.scan(), flat_wall_limit_m);
+
+  EXPECT_NEAR(slopes.relative[last], relative, slope_rounding * relative);
+  EXPECT_NEAR(slopes.range[last], slope, slope_rounding * slope);
+}
+
+/** @brief The first ray after a ray with no range has the analytic slope of the
+ * straight wall too. The mirrored scan has the slopes with the other sign. */
+TEST_P(SlopesAtEndOfFlatAngleWall, FollowWallAtFirstRay)
+{
+  const std::size_t first = wall_.ray_count - 1 - wall_.rayAt(last_place_);
+  const double relative = -wall_.relativeSlopeAt(last_place_);
+  const double slope = relative * wall_.rangeAt(last_place_);
+
+  const ScanSlopes slopes =
+    slopesOf(mirrored(wall_.scan()), flat_wall_limit_m);
+
+  EXPECT_NEAR(slopes.relative[first], relative,
+    slope_rounding * std::abs(relative));
+  EXPECT_NEAR(slopes.range[first], slope, slope_rounding * std::abs(slope));
+}
+
+/** @brief The ray beside the last one has the central difference of the ranges
+ * on its two sides, with neither change cut. */
+TEST_P(SlopesAtEndOfFlatAngleWall, AreCentralDifferenceBesideLastRay)
+{
+  const std::size_t beside = wall_.rayAt(last_place_ - 1);
+  const double before_m = wall_.rangeAt(last_place_ - 2);
+  const double after_m = wall_.rangeAt(last_place_);
+  const double two_spacings = 2.0 * raySpacing(wall_.ray_count);
+  const double slope = (after_m - before_m) / two_spacings;
+  const double relative = std::log(after_m / before_m) / two_spacings;
+
+  const ScanSlopes slopes = slopesOf(wall_.scan(), flat_wall_limit_m);
+
+  EXPECT_NEAR(slopes.range[beside], slope, slope_rounding * slope);
+  EXPECT_NEAR(slopes.relative[beside], relative, slope_rounding * relative);
+}
+
+/** @brief The runs begin at ray 100, and at ray 345 so that they pass from the
+ * last ray of the scan to the first. */
+INSTANTIATE_TEST_SUITE_P(FirstRays, SlopesAtEndOfFlatAngleWall,
+  ::testing::Values(100, 345));
+
+/** @brief Returns the relative slope at a ray of the straight line through the
+ * end-points of the two rays before it. The line runs along e, and its range d
+ * changes along the unit vector u of the ray by d' and along the quarter turn v
+ * of u by d. So `d' / d` is `(e . u) / (e . v)`. */
+double relativeSlopeOfLine(const std::vector<double>& ranges, std::size_t last)
+{
+  const auto bearingOf = [&ranges](std::size_t ray)
+  {
+    return rayBearing(ray, ranges.size(), 0.0);
+  };
+  const auto endPointOf = [&](std::size_t ray)
+  {
+    return Point{ranges[ray] * std::cos(bearingOf(ray)),
+      ranges[ray] * std::sin(bearingOf(ray))};
+  };
+  const Point from = endPointOf(last - 2);
+  const Point to = endPointOf(last - 1);
+  const Point along{to.x - from.x, to.y - from.y};
+  const double cosine = std::cos(bearingOf(last));
+  const double sine = std::sin(bearingOf(last));
+  return (along.x * cosine + along.y * sine) /
+    (along.y * cosine - along.x * sine);
+}
+
+/** @brief A last ray whose wall is seen at a flat angle has the slope of the
+ * line of the two rays before it, when the noise of the three ranges is within
+ * the limit. That noise moves the last ray from the line by more than the
+ * limit, because the line carries it on. The expected slope is that of the line
+ * in Cartesian coordinates. */
+TEST(SlopesAtNoisyEndOfFlatAngleWall, FollowLineOfTwoRaysBefore)
+{
+  const FlatAngleWall wall{360, 100, 20, 1.2};
+  const std::size_t last_place = wall.measured_count - 1;
+  const std::size_t last = wall.rayAt(last_place);
+  const double noise_m = 0.4 * flat_wall_limit_m;
+  std::vector<double> ranges = wall.scan();
+  ranges[last] += noise_m;
+  ranges[last - 1] += noise_m;
+  ranges[last - 2] -= noise_m;
+  const double relative = relativeSlopeOfLine(ranges, last);
+
+  const ScanSlopes slopes = slopesOf(ranges, flat_wall_limit_m);
+
+  EXPECT_NEAR(slopes.relative[last], relative, slope_rounding * relative);
+}
+
+/** @brief Without noise and with a limit of 0, the last ray of a wall seen at a
+ * flat angle has the analytic slope of the wall, whatever the rounding. */
+TEST(SlopesWithoutNoise, FollowWallAtLastRayWithLimitOfZero)
+{
+  for (const double distance_m : {1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7})
+  {
+    SCOPED_TRACE(distance_m);
+    const FlatAngleWall wall{360, 100, 20, distance_m};
+    const std::size_t last_place = wall.measured_count - 1;
+    const double relative = wall.relativeSlopeAt(last_place);
+
+    const ScanSlopes slopes = slopesOf(wall.scan(), 0.0);
+
+    EXPECT_NEAR(slopes.relative[wall.rayAt(last_place)], relative,
+      slope_rounding * relative);
+  }
+}
+
+/** @brief A last ray far from the line of the wall has the slopes 0 when the
+ * change beside it is cut, although the wall is seen at a flat angle. */
+TEST(SlopesBesideJump, AreZeroAtEndOfFlatAngleWall)
+{
+  const double jump_m = 1.0;
+  const FlatAngleWall wall{360, 100, 20, 1.2};
+  const std::size_t last_place = wall.measured_count - 1;
+  const std::size_t last = wall.rayAt(last_place);
+  std::vector<double> ranges = wall.scan();
+  ranges[last] += jump_m;
+
+  const ScanSlopes slopes = slopesOf(ranges, flat_wall_limit_m);
+
+  EXPECT_EQ(slopes.range[last], 0.0);
+  EXPECT_EQ(slopes.relative[last], 0.0);
+}
+
+/** @brief A last ray off the line of the wall takes its slope from the change
+ * beside it, when that change is smaller than the one before it and so is not
+ * cut. */
+TEST(SlopesBesideUncutChange, FollowChangeAtRayOffLineOfWall)
+{
+  const double change_m = -1.0;
+  const FlatAngleWall wall{360, 100, 20, 1.2};
+  const std::size_t last = wall.rayAt(wall.measured_count - 1);
+  std::vector<double> ranges = wall.scan();
+  ranges[last] = ranges[last - 1] + change_m;
+  const double spacing = raySpacing(wall.ray_count);
+  const double relative = std::log(ranges[last] / ranges[last - 1]) / spacing;
+
+  const ScanSlopes slopes = slopesOf(ranges, flat_wall_limit_m);
+
+  EXPECT_NEAR(slopes.range[last], change_m / spacing,
+    slope_rounding * std::abs(change_m / spacing));
+  EXPECT_NEAR(slopes.relative[last], relative,
+    slope_rounding * std::abs(relative));
+}
+
+/** @brief The last of the three rays that have a range in a run of three. */
+constexpr std::size_t last_of_three = 102;
+
+/** @brief Returns a scan in which three neighbouring rays have a range. */
+std::vector<double> runOfThree(double second_before_m, double before_m,
+  double last_m)
+{
+  const std::size_t ray_count = 360;
+  std::vector<double> ranges(ray_count,
+    std::numeric_limits<double>::infinity());
+  ranges[last_of_three - 2] = second_before_m;
+  ranges[last_of_three - 1] = before_m;
+  ranges[last_of_three] = last_m;
+  return ranges;
+}
+
+/** @brief A last ray counts as on the wall of the two rays before it up to
+ * sqrt(3) times the limit. The expected bound comes from a wall seen square,
+ * where the line of two rays adds a variance of 4 + 1 to that of the last ray,
+ * and the limit is made for a variance of 2. */
+TEST(SlopesAtEndOfSquareWall, FollowWallUpToTheNoiseOfThreeRanges)
+{
+  const double wall_m = 5.0;
+  const double limit_m = 0.1;
+  const double bound_m = std::sqrt((4.0 + 1.0 + 1.0) / 2.0) * limit_m;
+  const double spacing = raySpacing(runOfThree(1.0, 1.0, 1.0).size());
+  const double relative = std::tan(2.0 * spacing);
+  for (const double share_of_bound : {0.9, 1.1})
+  {
+    SCOPED_TRACE(share_of_bound);
+
+    const ScanSlopes slopes = slopesOf(runOfThree(wall_m,
+      wall_m / std::cos(spacing),
+      wall_m / std::cos(2.0 * spacing) + share_of_bound * bound_m), limit_m);
+
+    EXPECT_NEAR(slopes.relative[last_of_three],
+      share_of_bound < 1.0 ? relative : 0.0, slope_rounding);
+  }
+}
+
+/** @brief A last ray takes its slope from the change beside it when the line of
+ * the two rays before it does not cross it in front of the sensor and no limit
+ * cuts that change. */
+TEST(SlopesBesideUncutChange, FollowChangeWhereLineOfWallMissesRay)
+{
+  const std::size_t last = last_of_three;
+  const double near_m = 1.0;
+  const double far_m = 5.0;
+  const double last_m = 4.0;
+  const std::vector<double> ranges = runOfThree(near_m, far_m, last_m);
+  const double spacing = raySpacing(ranges.size());
+  const double slope = (last_m - far_m) / spacing;
+  const double relative = std::log(last_m / far_m) / spacing;
+
+  const ScanSlopes slopes =
+    slopesOf(ranges, std::numeric_limits<double>::infinity());
+
+  EXPECT_NEAR(slopes.range[last], slope, slope_rounding * std::abs(slope));
+  EXPECT_NEAR(slopes.relative[last], relative,
+    slope_rounding * std::abs(relative));
+}
+
+/** @brief Two rays before the last one that lie on two walls. The line through
+ * their end-points crosses the last ray about 160 m away. */
+constexpr double jump_from_m = 2.0;
+constexpr double jump_to_m = 3.95;
+
+/** @brief A limit far below the changes between these rays, in metres. */
+constexpr double jump_limit_m = 0.04;
+
+/** @brief A last ray after a jump between the two rays before it takes its
+ * slope from the change beside it, when that change is smaller than the jump
+ * and so is not cut. */
+TEST(SlopesBesideUncutChange, FollowChangeAfterJumpOfTwoRaysBefore)
+{
+  const double last_m = 5.0;
+  const std::vector<double> ranges =
+    runOfThree(jump_from_m, jump_to_m, last_m);
+  const double spacing = raySpacing(ranges.size());
+  const double slope = (last_m - jump_to_m) / spacing;
+  const double relative = std::log(last_m / jump_to_m) / spacing;
+
+  const ScanSlopes slopes = slopesOf(ranges, jump_limit_m);
+
+  EXPECT_NEAR(slopes.range[last_of_three], slope, slope_rounding * slope);
+  EXPECT_NEAR(slopes.relative[last_of_three], relative,
+    slope_rounding * relative);
+}
+
+/** @brief A last ray after a jump between the two rays before it has the slopes
+ * 0 when the change beside it is larger than the jump and so is cut. */
+TEST(SlopesBesideJump, AreZeroAfterJumpOfTwoRaysBefore)
+{
+  const double last_m = 8.0;
+
+  const ScanSlopes slopes =
+    slopesOf(runOfThree(jump_from_m, jump_to_m, last_m), jump_limit_m);
+
+  EXPECT_EQ(slopes.range[last_of_three], 0.0);
+  EXPECT_EQ(slopes.relative[last_of_three], 0.0);
+}
+
+/** @brief The limit of 4 deviations at a noise of 0.03 m in both scans. */
+const double noisy_limit_m = 4.0 * change_deviations * 0.03;
+
+/** @brief The ranges of three neighbouring rays. */
+struct ThreeRanges
+{
+  double second_before_m;
+  double before_m;
+  double last_m;
+};
+
+/** @brief A last ray has the slopes 0 when the change beside it is cut and the
+ * noise of the two rays before it hides whether their line meets it at all. */
+TEST(SlopesBesideJump, AreZeroWhereNoiseHidesWhetherLineMeetsRay)
+{
+  for (const ThreeRanges& run :
+    {ThreeRanges{1.0, 1.99, 8.0}, ThreeRanges{2.0, 3.95, 30.0}})
+  {
+    SCOPED_TRACE(run.last_m);
+
+    const ScanSlopes slopes = slopesOf(
+      runOfThree(run.second_before_m, run.before_m, run.last_m),
+      noisy_limit_m);
+
+    EXPECT_EQ(slopes.range[last_of_three], 0.0);
+    EXPECT_EQ(slopes.relative[last_of_three], 0.0);
+  }
+}
+
+/** @brief A last ray takes its slope from the change beside it when that change
+ * is not cut and the noise of the two rays before it hides whether their line
+ * meets it at all. */
+TEST(SlopesBesideUncutChange, FollowChangeWhereNoiseHidesWhetherLineMeetsRay)
+{
+  const double wide_limit_m = 1.0;
+  for (const ThreeRanges& run :
+    {ThreeRanges{1.0, 1.99, 2.5}, ThreeRanges{2.0, 3.95, 5.0}})
+  {
+    SCOPED_TRACE(run.last_m);
+    const std::vector<double> ranges =
+      runOfThree(run.second_before_m, run.before_m, run.last_m);
+    const double spacing = raySpacing(ranges.size());
+    const double slope = (run.last_m - run.before_m) / spacing;
+    const double relative = std::log(run.last_m / run.before_m) / spacing;
+
+    const ScanSlopes slopes = slopesOf(ranges, wide_limit_m);
+
+    EXPECT_NEAR(slopes.range[last_of_three], slope, slope_rounding * slope);
+    EXPECT_NEAR(slopes.relative[last_of_three], relative,
+      slope_rounding * relative);
+  }
+}
+
+/** @brief The last ray on a straight wall 1.2 m away has the analytic slope of
+ * the wall at every angle to it, also where the wall is seen square. The
+ * relative slope is the tangent of the angle between the ray and the normal. */
+TEST(SlopesAtEndOfWall, FollowWallAtEveryAngle)
+{
+  const double distance_m = 1.2;
+  const double spacing = raySpacing(360);
+  for (const int spacings_off_normal : {-85, -45, -1, 0, 1, 2, 45, 85, 88})
+  {
+    SCOPED_TRACE(spacings_off_normal);
+    const double angle = spacings_off_normal * spacing;
+    const auto rangeAt = [distance_m](double angle_to_normal)
+    {
+      return distance_m / std::cos(angle_to_normal);
+    };
+
+    const ScanSlopes slopes = slopesOf(runOfThree(
+      rangeAt(angle - 2.0 * spacing), rangeAt(angle - spacing),
+      rangeAt(angle)), noisy_limit_m);
+
+    EXPECT_NEAR(slopes.relative[last_of_three], std::tan(angle),
+      slope_rounding * std::max(1.0, std::abs(std::tan(angle))));
+  }
+}
+
+/** @brief Two rays alone show no wall to compare with. Both take their slope
+ * from the change between them when it is within the limit, and have the slopes
+ * 0 when it is not. */
+TEST(SlopesOfTwoRays, FollowTheirChangeWithinLimitOnly)
+{
+  const FlatAngleWall wall{360, 100, 2, 1.2};
+  const std::vector<double> ranges = wall.scan();
+  const double change_m = wall.rangeAt(1) - wall.rangeAt(0);
+  const double slope = change_m / raySpacing(wall.ray_count);
+  const double relative = std::log(wall.rangeAt(1) / wall.rangeAt(0)) /
+    raySpacing(wall.ray_count);
+
+  const ScanSlopes within = slopesOf(ranges, 2.0 * change_m);
+  const ScanSlopes beyond = slopesOf(ranges, change_m / 2.0);
+
+  for (const std::size_t ray : {wall.rayAt(0), wall.rayAt(1)})
+  {
+    EXPECT_NEAR(within.range[ray], slope, slope_rounding * slope);
+    EXPECT_NEAR(within.relative[ray], relative, slope_rounding * relative);
+    EXPECT_EQ(beyond.range[ray], 0.0);
+    EXPECT_EQ(beyond.relative[ray], 0.0);
+  }
+}
+
 /** @brief The poses in the irregular room at which Jacobians are taken. */
 const auto jacobian_poses = ::testing::Values(
   Pose{2.6, 1.9, 0.0}, Pose{1.4, 1.1, 0.7}, Pose{4.3, 2.4, -2.5});

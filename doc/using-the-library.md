@@ -66,7 +66,7 @@ int main()
 }
 ```
 
-The program prints one line for each match, and both poses lie close to `truth`. The second match uses the end-points of the earlier scan as its reference and the pose of that scan as its initial estimate.
+The program prints one line for each match, and both poses lie close to `truth`. The second match uses the ring of the earlier scan as its reference and the pose of that scan as its initial estimate. `scanToReference` makes this ring from the end-points of the scan. [An earlier scan](chord.md#an-earlier-scan) says which edges of the ring are no walls.
 
 ## What goes in
 
@@ -74,17 +74,51 @@ A scan covers a whole turn and holds one range per ray, in metres. Ray 0 points 
 
 An estimator is made for one number of rays, which has to be at least 130 with the default settings. The constructor throws `std::invalid_argument` for a lower number, and `match` throws it for a scan with another number of rays than the estimator was made for.
 
-Every pose is in the frame of the reference, in metres and radians. A map is one closed polygon or several, and a polygon inside another one is a hole. An occupancy grid, laid out as in the ROS message of that name, becomes a reference through `gridToReference` in `chord_localisation/occupancy_grid.hpp`.
+Every pose is in the frame of the reference, in metres and radians. A map is one closed polygon or several, and a polygon inside another one is a hole. An occupancy grid, laid out as in the ROS message of that name, becomes a reference through `gridToReference` in `chord_localisation/occupancy_grid.hpp`. Its walls run through the middles of the occupied cells, along the rows and the columns.
 
 The initial estimate has to be near the true pose, because the result never leaves the bounds around it. By default the bounds are 0.2 m along x, 0.2 m along y and 0.786 rad in heading. The settings `bound_xy_m` and `bound_heading_rad` change them.
 
 The fourth argument of `match` is the standard deviation of the noise on the difference between a measured range and the range cast from the reference, in metres. It is optional, and the example leaves it out. Without it, `match` returns the pose it ends at and does not test it. With it, `match` tests its result and starts again from another pose when the test fails. The fifth argument then has to supply those poses, and `uniformRestarts` makes a source of them. When every start fails the test, `match` still returns the one that fits best.
 
+Compile the library without `-Ofast` and `-ffast-math`. With `-Ofast`, a match in which more than half of the rays were infinite did not end within 20 s, and with `-fno-finite-math-only` added it did (measured).
+
 ## What comes out
 
-`match` returns an empty `std::optional` when the initial estimate lies outside the reference, or when no ray has both a range and a known wall to compare it with.
+`match` returns an empty `std::optional` when no ray has both a range and a known wall to compare it with, from any start. It also does so when the initial estimate lies outside the reference, unless the reference is one earlier scan with a [wide run of missing rays](non-panoramic.md#the-words-of-this-page). A match may start anywhere around such a scan, so it can return a wrong pose for a start behind a wall.
 
 The covariance is a 3 by 3 matrix in x, y and heading, in square metres, metres times radians and square radians. It says how far the noise of the ranges moves the pose. It takes the reference as right, so it does not include the errors of a map. The covariance is an `std::optional` too, and it is empty when the rays do not fix the pose, for example when three rays or fewer agree with the reference.
+
+## A scan of a lidar that moves
+
+A lidar takes the rays of a scan one after the other. When the lidar moves meanwhile, each range starts from another place, and the scan comes out bent. The library matches a scan as it is, and corrects it only when you ask for that. [How CHORD works](chord.md#a-scanner-that-moves-during-a-scan) explains the correction.
+
+For a single match, call `scanFromOnePose` of `chord_localisation/scan_layout.hpp` before `match`. It needs the velocity of the lidar and the times of the rays:
+
+```cpp
+const double turn_s = 0.1;
+const double spacing_s = turn_s / static_cast<double>(scan.size());
+const Pose velocity{1.0, 0.0, 0.5};
+const RayTimes ray_times{0.0, spacing_s};
+
+const std::vector<double> still =
+  scanFromOnePose(scan, velocity, ray_times);
+```
+
+The velocity is in the frame of the lidar, in metres and radians per second. In the example the lidar drives straight ahead at 1 m/s and turns to the left at 0.5 rad/s. `first_s` of `RayTimes` is the time of ray 0, and `spacing_s` is the time from each ray to the next one counter-clockwise. Both are in seconds, and they count from the instant whose pose you want. With 0 for ray 0, a match of `still` gives the pose at the first ray.
+
+The times are one line over the whole turn. The lidar therefore has to begin its turn at ray 0, which points straight behind. When it turns clockwise, it has to begin at the last ray, and `spacing_s` is negative. For a lidar that begins elsewhere, the scan and the velocity have to be turned first. [Maintaining CHORD](chord_maintenance.md#how-the-times-become-one-line) says how the node does this.
+
+The class `Odometry` of `chord_localisation/odometry.hpp` corrects each scan by the motion between its last two poses when `corrects_sweep` is set. This setting is off by default in the library, and on in the node. Give each scan its times in `ray_times`, counted from the middle of the turn:
+
+```cpp
+OdometrySettings settings;
+settings.corrects_sweep = true;
+
+const StampedScan stamped{stamp_s, scan, std::nullopt,
+  {-0.5 * turn_s, spacing_s}};
+```
+
+The pose that `process` returns is then the one in the middle of the turn. Do not count from the first ray here, because the error of the odometry can then grow from scan to scan. [Maintaining CHORD](chord_maintenance.md#why-the-odometry-counts-the-times-from-the-middle) gives the reason. By default all times are 0, and such a scan is matched as it is.
 
 ## Threads
 

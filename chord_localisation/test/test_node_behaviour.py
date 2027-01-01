@@ -39,23 +39,20 @@ import unittest
 
 from chord_localisation_test_support import (
     BEFORE_ZERO_STAMP,
+    build_narrow_scan,
     build_scan,
     FIRST_STAMP,
     FOURTH_STAMP,
     Harness,
     interface_node,
     LEAST_RAYS,
-    NARROW_FIRST_ANGLE,
-    NARROW_RAYS,
+    NARROW_FIELD_OF_VIEW,
     NODE_NAME,
     NodeCase,
-    noisy,
     OWN_FRAME,
     pose_of,
     relative,
-    room_scan,
     ROUNDING,
-    scan_message,
     SCAN_SIZE,
     scans_with_unusable_angles,
     SECOND_STAMP,
@@ -365,11 +362,7 @@ class TestNodeBehaviour(NodeCase):
         """Measure the right step with a laser that sees 270 degrees."""
         first, second = (3.0, 2.5, 0.0), (3.12, 2.42, 0.1)
         scans = [
-            scan_message(
-                stamp,
-                noisy(room_scan(*pose, first_angle=NARROW_FIRST_ANGLE)
-                      [:NARROW_RAYS], seed=str(stamp)),
-                first_angle=NARROW_FIRST_ANGLE)
+            build_narrow_scan(stamp, pose, NARROW_FIELD_OF_VIEW)
             for stamp, pose in ((FIRST_STAMP, first), (SECOND_STAMP, second))]
 
         self.harness.call('start')

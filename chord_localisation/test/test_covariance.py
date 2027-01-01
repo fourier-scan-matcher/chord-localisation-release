@@ -43,6 +43,7 @@ from chord_amelioration_test_support import (
     corrections_by,
     ESTIMATE_VARIANCES,
     ROBOT_FRAME,
+    TRUE_ROBOT_POSE,
     true_sensor_pose,
 )
 from chord_localisation_test_support import (
@@ -98,6 +99,9 @@ LARGEST_CORRELATION = 0.5
 
 LASER_ON_ROBOT = (0.0, 0.0, 0.0)
 LASER_ON_ARM = (3.0, -2.0, 0.4)
+ODOM_FRAME = 'odom'
+WAY = (0.5, -1.5, 0.3)
+WHEEL_STAMPS = (stamp_of(50), stamp_of(51))
 COVARIANCE_TOLERANCE = 0.01
 
 
@@ -139,6 +143,36 @@ class CovarianceCase(NodeCase):
         """Require a covariance to be the expected one, entry for entry."""
         for index, (entry, wanted) in enumerate(zip(found, expected)):
             self.assertAlmostEqual(entry, wanted, msg='entry %d' % index)
+
+    def assert_carried(self, first, second, start):
+        """
+        Require the covariance of the second pose to be that of the first one.
+
+        It is carried from the place of the start to that of the second pose.
+        """
+        end = pose_of(second.pose)
+        jacobian = ((1.0, 0.0, start[1] - end[1]),
+                    (0.0, 1.0, end[0] - start[0]),
+                    (0.0, 0.0, 1.0))
+        of_start, of_end = (
+            [[pose.covariance[row * COVARIANCE_SIZE + column]
+              for column in PLANAR_ROWS] for row in PLANAR_ROWS]
+            for pose in (first, second))
+        expected = [
+            [sum(jacobian[row][i] * of_start[i][j] * jacobian[column][j]
+                 for i in range(3) for j in range(3))
+             for column in range(3)] for row in range(3)]
+        self.assertGreater(expected[0][0], 1.1 * of_start[0][0],
+                           'the way adds too little to show')
+
+        for row in range(3):
+            for column in range(3):
+                scale = math.sqrt(expected[row][row]
+                                  * expected[column][column])
+                self.assertAlmostEqual(
+                    of_end[row][column], expected[row][column],
+                    delta=COVARIANCE_TOLERANCE * scale,
+                    msg='entry %d, %d' % (row, column))
 
     def assert_from_a_match(self, covariance):
         """
@@ -318,29 +352,44 @@ class TestCorrectedCovariance(CovarianceCase):
         harness.call('stop')
 
         robot = pose_of(found['laser_on_arm'].pose)
-        laser = compose(robot, LASER_ON_ARM)
-        jacobian = ((1.0, 0.0, laser[1] - robot[1]),
-                    (0.0, 1.0, robot[0] - laser[0]),
-                    (0.0, 0.0, 1.0))
-        of_laser, of_robot = (
-            [[found[frame_id].covariance[row * COVARIANCE_SIZE + column]
-              for column in PLANAR_ROWS] for row in PLANAR_ROWS]
-            for frame_id in ('laser_on_robot', 'laser_on_arm'))
-        expected = [
-            [sum(jacobian[row][i] * of_laser[i][j] * jacobian[column][j]
-                 for i in range(3) for j in range(3))
-             for column in range(3)] for row in range(3)]
-        self.assertGreater(expected[0][0], 1.1 * of_laser[0][0],
-                           'the arm adds too little to show')
+        self.assert_carried(found['laser_on_robot'], found['laser_on_arm'],
+                            compose(robot, LASER_ON_ARM))
 
-        for row in range(3):
-            for column in range(3):
-                scale = math.sqrt(expected[row][row]
-                                  * expected[column][column])
-                self.assertAlmostEqual(
-                    of_robot[row][column], expected[row][column],
-                    delta=COVARIANCE_TOLERANCE * scale,
-                    msg='entry %d, %d' % (row, column))
+    def test_the_covariance_is_carried_to_the_stamp_of_the_estimate(self):
+        """
+        Carry the covariance of the robot along its way after the scan.
+
+        The same scan is corrected twice from the same place of the laser, by
+        an estimate at its stamp and by one that comes later. A turn of the
+        robot at the scan moves its place at the later stamp sideways by that
+        angle times the way, which gives the expected second covariance.
+        """
+        harness = AmeliorationHarness(MATCH_NODE)
+        self.addCleanup(harness.destroy_node)
+        harness.wait_for_connection()
+        harness.publish_map(FIRST_STAMP)
+        harness.publish_sensor_placement()
+        transform_publisher = harness.create_publisher(TFMessage, '/tf', 10)
+        harness.spin(1.0)
+        places = {WHEEL_STAMPS[0]: LASER_ON_ROBOT, WHEEL_STAMPS[1]: WAY}
+        transform_publisher.publish(TFMessage(transforms=[
+            planar_transform(ODOM_FRAME, ROBOT_FRAME, place, stamp=stamp)
+            for stamp, place in places.items()]))
+        harness.publish_scan(WHEEL_STAMPS[0])
+        harness.spin(0.5)
+        harness.call('start')
+
+        found = []
+        for stamp, place in places.items():
+            harness.clear()
+            harness.publish_estimate(
+                stamp, compose(compose(TRUE_ROBOT_POSE, PUSH), place))
+            harness.spin_until(lambda: harness.corrected, 5.0)
+            self.assertEqual(len(harness.corrected), 1)
+            found.append(harness.corrected[0].pose)
+        harness.call('stop')
+
+        self.assert_carried(*found, pose_of(found[0].pose))
 
     def test_a_match_without_a_covariance_gives_the_bounds(self):
         """Give the squares of the bounds when the match has no covariance."""
